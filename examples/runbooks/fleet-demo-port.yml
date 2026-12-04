@@ -1,0 +1,10 @@
+apiVersion: fleet.sponzey.dev/v1alpha1
+kind: Runbook
+name: fleet-demo-port
+description: Check the existing Fleet demo Controller listener on the isolated Linux host.
+selector: role=fleet-demo
+steps:
+  - id: controller-listener
+    port.check:
+      host: 127.0.0.1
+      port: 34841
