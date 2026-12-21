@@ -37,6 +37,12 @@ if (packageJson.repository?.url !== expectedNpmRepository) {
   process.exit(1);
 }
 
+if (packageJson.homepage !== expectedCargoRepository + "#readme" ||
+    packageJson.bugs?.url !== expectedCargoRepository + "/issues") {
+  console.error("npm wrapper homepage and issue tracker must match the Fleet repository");
+  process.exit(1);
+}
+
 const cargoVersion = versionMatch[1];
 
 if (packageJson.version !== cargoVersion) {

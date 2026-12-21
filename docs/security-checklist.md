@@ -1,5 +1,9 @@
 # Security Checklist
 
+- For standalone releases, confirm the [release signing fingerprint](release-notes-mvp.md#release-signing-key)
+  independently, verify the detached signature, then verify each archive checksum.
+  Use the archived v0.0.20 key only for its original release.
+
 - Command/direct Runbook/DriftCheck/catalog Runbook/remediation new-Job storage guards: fresh DB/artifact observation after HTTP auth preflight and outside
   store locks; canonical authority precedes pure capacity checks before effects/commit. SQLite tests cover
   low/unknown/stale, expiry at final commit and whole-bundle rollback; real HTTP checks auth priority,

@@ -1,7 +1,19 @@
 {
   "name": "@sponzey/fleet",
   "version": "0.1.14",
-  "description": "Sponzey Fleet Rust binary distribution wrapper",
+  "description": "Manage servers with signed jobs, approvals, runbooks and audit logs using the self-hosted Sponzey Fleet CLI, Controller and Agent.",
+  "homepage": "https://github.com/sponzey-dev/Fleet#readme",
+  "bugs": {
+    "url": "https://github.com/sponzey-dev/Fleet/issues"
+  },
+  "keywords": [
+    "sponzey",
+    "fleet",
+    "server-automation",
+    "runbooks",
+    "configuration-management",
+    "cli"
+  ],
   "bin": {
     "fleet": "bin/fleet"
   },

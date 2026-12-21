@@ -1,5 +1,25 @@
 # Sponzey Fleet v0.1.14
 
+## Release signing key
+
+The move to `sponzey-dev/Fleet` introduces a new RSA-3072 key for standalone
+release checksums. For v0.1.14, pin the [new public key](release-signing-public.pem)
+after checking its SHA-256 fingerprint against an independently trusted copy.
+The fingerprint of the DER-encoded public key is
+`94177bb7232986c712c66dbc9f0c20624f063fd13e6cd0be1bf886df26be0273`.
+
+From a trusted checkout, verify the signature before unpacking downloads.
+
+```sh
+openssl pkey -pubin -in docs/release-signing-public.pem -outform DER | openssl dgst -sha256
+./scripts/verify_release_signature.sh dist/release docs/release-signing-public.pem
+./scripts/verify_standalone_artifacts.sh dist/release
+```
+
+For a rollback to v0.0.20, use its [archived public key](release-signing-public-v0.0.20.pem)
+to verify that version's original checksums. This change leaves Controller and Agent
+identities, job signing keys and TLS certificates unchanged.
+
 ## Upgrade from v0.0.20
 
 Back up the Controller, finish pending work and upgrade the Controller and Agents together.

@@ -56,6 +56,11 @@ for (const [name, os, cpu] of expected) {
     console.error(`${dir} repository must be ${expectedRepository}`);
     process.exit(1);
   }
+  if (packageJson.homepage !== wrapperPackage.homepage ||
+      packageJson.bugs?.url !== wrapperPackage.bugs?.url) {
+    console.error(`${dir} homepage and issue tracker must match the wrapper`);
+    process.exit(1);
+  }
 }
 
 console.log("platform optional package checks passed");

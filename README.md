@@ -79,6 +79,7 @@ not aim to replace a full metrics, logging, or alerting platform.
 
 Changes since v0.0.20
 
+- **Update your release verification key.** Verify standalone v0.1.14 downloads with the [new checksum signing key](docs/release-notes-mvp.md#release-signing-key). Keep the previous public key for v0.0.20.
 - **Upgrade the Controller and Agents together.** Back up the Controller and finish pending work first. Protocol v2 rejects v1 peers and previously signed tasks that lack the required execution context. Review old pending tasks before creating replacements.
 - Use personal administrator accounts, roles and revocable CLI tokens. Audit records identify the operator who requested and approved each job.
 - Review the exact Agent or label selection separately in Run and Runbooks. Changing the target clears confirmation. Follow stored output back to the approval and audit records.

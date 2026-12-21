@@ -1,5 +1,10 @@
 # Security Model
 
+Standalone releases use a dedicated checksum signing identity. Pin the key for
+the exact release using the [key transition guide](release-notes-mvp.md#release-signing-key).
+The previous key remains available for verifying v0.0.20. A key downloaded
+alongside an archive needs independent verification before it can establish trust.
+
 Controller file persistence uses a corrected bundled SQLite engine (3.51.3+) with
 WAL and explicit FULL commits. Report staging/effects/receipts retain their existing
 durable transaction and authorization boundaries; the Agent journal remains

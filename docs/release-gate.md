@@ -225,7 +225,7 @@ process env를 중간에 변경하지 않아야 한다.
 manifest signature도 검증한다.
 
 ```bash
-./scripts/verify_release_signature.sh dist/release ./release-public-key.pem
+./scripts/verify_release_signature.sh dist/release docs/release-signing-public.pem
 ```
 
 Tagged releases and manual workflow runs are fail-closed: the release workflow
