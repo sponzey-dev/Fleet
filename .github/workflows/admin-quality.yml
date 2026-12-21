@@ -1,0 +1,40 @@
+name: Web Admin quality
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Strict types, API, tests and static build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup compatible Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "^24.15.0"
+          package-manager-cache: false
+
+      - name: Record actual Node.js patch
+        run: node --version
+
+      - name: Install locked development dependencies
+        run: npm ci --workspace web-admin --force --ignore-scripts
+
+      - name: Check strict types and API surface
+        run: npm run typecheck --workspace web-admin
+
+      - name: Test Admin behavior and gate failures
+        run: npm test --workspace web-admin
+
+      - name: Build static assets
+        run: npm run build --workspace web-admin

@@ -39,10 +39,7 @@ jobs:
       - name: Test performance gate comparison
         run: node ./scripts/test_catalog_performance_gate.js
 
-      - name: Compile benchmark target
-        run: cargo test -p fleet-application --lib --no-run
-
-      - name: Record seven warm samples
+      - name: Build the test harness and record seven warm samples
         run: ./scripts/catalog_performance_gate.sh record --runner-label ubuntu-22.04 --report dist/catalog-performance/report.json
 
       - name: Verify committed baseline

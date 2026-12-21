@@ -3,26 +3,31 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {record,requiredValue} from "./test-support.js";
+
+/** @typedef {{job_id:string,source_id:string,commit:string,path:string,checksum:string,target_agent_ids:string[]}} CatalogBody */
+/** @typedef {{body:CatalogBody,status:'pending_approval'|'partial_success'|'canceled',approvalId:string}} CatalogEntry */
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 // This public dummy value is fixture data, not a valid Fleet admin token.
 const fixtureAuthorization = "Bearer fixture-admin";
-const cases = ["long", "slow", "other", "forbidden", "missing", "retry", "unknown", "wide", "large"];
+const cases = ["long", "slow", "other", "forbidden", "missing", "retry", "unknown", "failed", "wide", "large"];
 const reads = new Map(cases.map((id) => [id, 0]));
 const outputReads = new Map(cases.map((id) => [id, 0]));
 const pageReads = new Map(cases.map((id) => [id, 0]));
 const catalogReads = { sources: 0, revisions: 0, documents: 0, operations: 0 };
 const catalogWrites = { sync: 0, activate: 0 };
-const syncOperations = new Map();
-const catalogJobs = new Map();
+/** @type {Map<string,{reads:number,input:string}>} */ const syncOperations = new Map();
+/** @type {Map<string,CatalogEntry>} */ const catalogJobs = new Map();
 const catalogJobWrites = { create: 0, approve: 0, reject: 0 };
 let catalogActiveCommit = "a".repeat(40);
 const catalogSourceId = `catalog-${"long-source-".repeat(8)}a`;
 const catalogPath = `runbooks/${"nested-component/".repeat(12)}`;
-const assets = new Map([
+/** @type {Map<string,readonly [file:string,mime:string]>} */ const assets = new Map([
   ["/admin/", ["index.html", "text/html"]],
   ["/admin/index.html", ["index.html", "text/html"]],
   ["/admin/styles.css", ["styles.css", "text/css"]],
+  ["/admin/api.schema.json", ["api.schema.json", "application/json"]],
   ["/admin/app.js", ["app.js", "application/javascript"]],
   ["/admin/api-client.js", ["api-client.js", "application/javascript"]],
   ["/admin/admin-accounts.js", ["admin-accounts.js", "application/javascript"]],
@@ -33,25 +38,29 @@ const assets = new Map([
   ["/admin/catalog-job.js", ["catalog-job.js", "application/javascript"]],
 ]);
 
+/** @param {string} id @param {number} [count] */
 function job(id, count = 0) {
-  const status = id === "unknown" ? "failed" : id === "long" && count < 52 ? "running" : "success";
+  const status = id === "unknown" || id === "failed" ? "failed" : id === "long" && count < 52 ? "running" : "success";
+  const failure=id==="failed"?"fixture_command_failed":"execution_outcome_unknown";
   return {
     id: `fixture-${id}`, status, dispatch_state: status === "running" ? "running" : status === "success" ? "completed" : "failed",
     command_program: "fixture-only", command_args: [], target_count: 2,
-    last_error: status === "failed" ? "execution_outcome_unknown" : "",
+    last_error: status === "failed" ? failure : "",
     target_agents: [
       { agent_id: id === "wide" ? `fixture-agent-${"long-name-".repeat(18)}` : "fixture-agent-a", connected: true, status: "online", assignment_status: "succeeded", task_id: `task-${id}-a`, last_error: "" },
-      { agent_id: "fixture-agent-b", connected: true, status: "online", assignment_status: status === "running" ? "started" : status === "success" ? "succeeded" : "failed", task_id: `task-${id}-b`, last_error: status === "failed" ? "execution_outcome_unknown" : "" },
+      { agent_id: "fixture-agent-b", connected: true, status: "online", assignment_status: status === "running" ? "started" : status === "success" ? "succeeded" : "failed", task_id: `task-${id}-b`, last_error: status === "failed" ? failure : "" },
     ],
     rendered_artifacts: [],
   };
 }
 
+/** @param {import('node:http').ServerResponse} response @param {number} status @param {unknown} body */
 function json(response, status, body) {
   response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   response.end(JSON.stringify(body));
 }
 
+/** @param {string} id */
 function outputChunks(id) {
   if (id === "large") return Array.from({ length: 320 }, (_, i) => ({
     agent_id: i % 2 === 0 ? "fixture-agent-a" : "fixture-agent-b", stream: i % 2 === 0 ? "stdout" : "stderr",
@@ -65,6 +74,7 @@ function outputChunks(id) {
 
 // Test-only position format. It deliberately does not emulate the Controller's
 // trust/epoch codec: browser callers must keep any returned position opaque.
+/** @param {string} id @param {URLSearchParams} query */
 function outputPage(id, query) {
   const scope = JSON.stringify([id, query.get("agent_id"), query.get("stream")]);
   const limit = Number(query.get("limit") ?? 128), budget = Number(query.get("max_bytes") ?? 65536);
@@ -72,10 +82,10 @@ function outputPage(id, query) {
   let index = 0, offset = 0;
   if (query.has("after")) {
     const raw = query.get("after");
-    if (!raw.startsWith("op1.")) return null;
+    if (raw===null || !raw.startsWith("op1.")) return null;
     try {
-      const cursor = JSON.parse(Buffer.from(raw.slice(4), "base64url").toString("utf8"));
-      if (cursor.scope !== scope || !Number.isSafeInteger(cursor.index) || !Number.isSafeInteger(cursor.offset) || cursor.index < 0 || cursor.offset < 0) return null;
+      const cursor = record(JSON.parse(Buffer.from(raw.slice(4), "base64url").toString("utf8")));
+      if (cursor.scope !== scope || typeof cursor.index!=="number" || typeof cursor.offset!=="number" || !Number.isSafeInteger(cursor.index) || !Number.isSafeInteger(cursor.offset) || cursor.index < 0 || cursor.offset < 0) return null;
       index = cursor.index; offset = cursor.offset;
     } catch { return null; }
   }
@@ -102,6 +112,7 @@ function outputPage(id, query) {
 }
 
 // Catalog Job/approval data below is synthetic process memory. No document is executed.
+/** @param {CatalogEntry} entry */
 function catalogJobDetail(entry) {
   const status = entry.status;
   return { id: entry.body.job_id, status, dispatch_state: status === "partial_success" ? "completed" : status,
@@ -113,11 +124,17 @@ function catalogJobDetail(entry) {
     catalog_provenance: {source_id:entry.body.source_id,commit:entry.body.commit,path:entry.body.path,checksum:entry.body.checksum},
     rendered_artifacts:[],strategy:{concurrency:1,max_failures:null},target_connected:true,created_at_ms:0,updated_at_ms:0,expires_at_ms:null,last_error:"" };
 }
+/** @param {CatalogEntry} entry */
 function catalogApproval(entry) { return { id:entry.approvalId,job_id:entry.body.job_id,requester:"fixture-operator",approver:entry.status==="pending_approval"?null:"fixture-reviewer",
   reason:"Synthetic browser-only review",status:entry.status==="pending_approval"?"pending":entry.status==="canceled"?"rejected":"approved",expires_at_ms:Date.now()+300000,created_at_ms:0,decided_at_ms:null }; }
+/** @param {import('node:http').IncomingMessage} request */
 async function fixtureBody(request) {
-  let body="";for await(const chunk of request){body+=chunk;if(Buffer.byteLength(body)>65536)throw Error("fixture input limit");}return JSON.parse(body);
+  let body="";for await(const chunk of request){body+=chunk;if(Buffer.byteLength(body)>65536)throw Error("fixture input limit");}return record(JSON.parse(body));
 }
+/** @param {Record<string,unknown>} value @returns {value is CatalogBody} */
+function isCatalogBody(value){return typeof value.job_id==="string"&&typeof value.source_id==="string"&&typeof value.commit==="string"&&typeof value.path==="string"&&typeof value.checksum==="string"
+  &&Array.isArray(value.target_agent_ids)&&value.target_agent_ids.every(id=>typeof id==="string");}
+/** @param {CatalogEntry} entry @param {URLSearchParams} query */
 function catalogJobPage(entry, query) {
   const done=entry.status==="partial_success", after=query.get("after"), final=`op1.catalog-${entry.body.job_id}-final`, waiting=`op1.catalog-${entry.body.job_id}-waiting`;
   const items=done&&after!==final?entry.body.target_agent_ids.map((id,i)=>{const data=`Synthetic catalog result for Agent ${i+1}\n`;return {chunk_key:String(i+1),agent_id:id,stream:"stdout",sequence:"0",offset_bytes:"0",total_bytes:String(Buffer.byteLength(data)),data,chunk_complete:true};}):[];
@@ -151,6 +168,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === "POST" && path === "/api/selectors/preview") {
     let body;try{body=await fixtureBody(request);}catch{json(response,400,{error:"fixture_invalid_input"});return;}
+    if(typeof body.selector!=="string"){json(response,400,{error:"fixture_invalid_input"});return;}
     if(body.selector?.includes("forbidden")){json(response,403,{error:"fixture_forbidden"});return;}
     const agents=body.selector?.includes("empty")?[]:[
       {agent_id:"fixture-agent-a",name:`Web ${"long-hostname-".repeat(8)}`,status:"online",labels:[],selected_for_dispatch:true},
@@ -163,10 +181,11 @@ const server = createServer(async (request, response) => {
   if (request.method === "POST" && path === "/api/jobs/catalog-runbook") {
     let body;try{body=await fixtureBody(request);}catch{json(response,400,{error:"fixture_invalid_input"});return;}
     catalogJobWrites.create++;
+    if(!isCatalogBody(body)){json(response,400,{error:"fixture_invalid_reference"});return;}
     if(catalogJobs.has(body.job_id)){json(response,409,{error:"job_already_exists"});return;}
     if(body.source_id!==catalogSourceId||body.commit!==catalogActiveCommit||body.checksum!=="c".repeat(64)){json(response,409,{error:"catalog_selection_changed"});return;}
     if("runbook_document"in body||"actor"in body||!Array.isArray(body.target_agent_ids)||!body.target_agent_ids.length){json(response,400,{error:"fixture_invalid_reference"});return;}
-    const entry={body,status:"pending_approval",approvalId:`approval-${body.job_id}`};catalogJobs.set(body.job_id,entry);
+    /** @type {CatalogEntry} */ const entry={body,status:"pending_approval",approvalId:`approval-${body.job_id}`};catalogJobs.set(body.job_id,entry);
     json(response,201,{job_id:body.job_id,status:entry.status,target_count:body.target_agent_ids.length,assignment_count:body.target_agent_ids.length,approval_request_id:entry.approvalId});return;
   }
   const decision=path.match(/^\/api\/approvals\/(approval-job-catalog-ui-[^/]+)\/(approve|reject)$/);
@@ -174,7 +193,7 @@ const server = createServer(async (request, response) => {
     request.resume();const entry=[...catalogJobs.values()].find(e=>e.approvalId===decision[1]);
     if(!entry){json(response,404,{error:"fixture_missing_approval"});return;}
     if(entry.status!=="pending_approval"){json(response,409,{error:"fixture_approval_decided"});return;}
-    entry.status=decision[2]==="approve"?"partial_success":"canceled";catalogJobWrites[decision[2]]++;
+    entry.status=decision[2]==="approve"?"partial_success":"canceled";if(decision[2]==="approve")catalogJobWrites.approve++;else catalogJobWrites.reject++;
     json(response,200,catalogApproval(entry));return;
   }
   if(request.method==="GET"&&path==="/api/approvals"){json(response,200,[...catalogJobs.values()].filter(e=>e.status==="pending_approval").map(catalogApproval));return;}
@@ -192,12 +211,13 @@ const server = createServer(async (request, response) => {
   // They never call Fleet, Git, a database, a service or an external authority.
   const command = path.match(/^\/api\/catalog\/sources\/([^/]+)\/(sync|activate)$/);
   if (request.method === "POST" && command && command[1] === catalogSourceId) {
-    let body = "";
+    let encoded = "";
     for await (const chunk of request) {
-      body += chunk;
-      if (Buffer.byteLength(body) > 4096) { json(response, 413, { error: "fixture_body_limit" }); return; }
+      encoded += chunk;
+      if (Buffer.byteLength(encoded) > 4096) { json(response, 413, { error: "fixture_body_limit" }); return; }
     }
-    try { body = JSON.parse(body); } catch { json(response, 400, { error: "fixture_bad_json" }); return; }
+    let body;
+    try { body = record(JSON.parse(encoded)); } catch { json(response, 400, { error: "fixture_bad_json" }); return; }
     if (command[2] === "sync" && typeof body.operation_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(body.operation_id)) {
       const id = `canonical-${body.operation_id}`;
       if (!syncOperations.has(id)) syncOperations.set(id, { reads: 0, input: body.operation_id });
@@ -230,19 +250,19 @@ const server = createServer(async (request, response) => {
     if (id === "forbidden") { json(response, 403, { error: "fixture_forbidden" }); return; }
     if (id === "missing") { json(response, 404, { error: "fixture_missing" }); return; }
     if (output === "/output-page") {
-      pageReads.set(id, pageReads.get(id) + 1);
+      pageReads.set(id, requiredValue(pageReads.get(id)) + 1);
       const page = outputPage(id, url.searchParams);
       if (!page) json(response, 400, { error: "fixture_invalid_position" });
-      else if (page.metadataTooLarge) json(response, 413, { error: "fixture_metadata_too_large" });
+      else if ("metadataTooLarge" in page) json(response, 413, { error: "fixture_metadata_too_large" });
       else json(response, 200, page);
       return;
     }
     if (output) {
-      outputReads.set(id, outputReads.get(id) + 1);
+      outputReads.set(id, requiredValue(outputReads.get(id)) + 1);
       json(response, 200, outputChunks(id));
       return;
     }
-    const count = reads.get(id) + 1;
+    const count = requiredValue(reads.get(id)) + 1;
     reads.set(id, count);
     if (id === "retry" && count < 3) { json(response, 503, { error: "fixture_transient" }); return; }
     if (id === "slow") {
@@ -283,7 +303,8 @@ const server = createServer(async (request, response) => {
     const items = documents
       ? (after ? ["z"] : Array.from({ length: 50 }, (_, i) => String(i).padStart(3, "0"))).map(key => ({ kind: "runbook", path: `${catalogPath}${key}.yaml`, checksum: "c".repeat(64) }))
       : (after ? ["b".repeat(40)] : Array.from({ length: 50 }, (_, i) => (BigInt(`0x${"a".repeat(40)}`) + BigInt(i)).toString(16))).map(commit => ({ commit, state: "ready", document_count: 50, failure: null }));
-    json(response, 200, { items, next_after: after ? null : documents ? items.at(-1).path : items.at(-1).commit }); return;
+    const last=requiredValue(items.at(-1));
+    json(response, 200, { items, next_after: after ? null : "path" in last ? last.path : last.commit }); return;
   }
   if (path === "/api/audit/export") { json(response, 200, { items: [], next_cursor: null }); return; }
   if (path === "/api/controller/signing-rotation/status") { json(response, 200, {}); return; }
@@ -291,8 +312,13 @@ const server = createServer(async (request, response) => {
 });
 server.requestTimeout = 10000;
 server.headersTimeout = 10000;
-server.listen(17701, "127.0.0.1", () => {
-  console.log("Synthetic browser fixture (Catalog writes are memory-only): http://127.0.0.1:17701/admin/#run (dummy token: fixture-admin)");
+// The optional first argument selects a port; 0 gives isolated tests an owned ephemeral listener.
+const port=Number(process.argv[2]??17701);
+if(!Number.isInteger(port)||port<0||port>65535)throw new Error("Fixture port must be an integer from 0 to 65535.");
+server.listen(port, "127.0.0.1", () => {
+  const address=server.address();
+  if(!address||typeof address==="string")throw new Error("Fixture must own a TCP listener.");
+  console.log(`Synthetic browser fixture (Catalog writes are memory-only): http://127.0.0.1:${address.port}/admin/#run (dummy token: fixture-admin)`);
 });
 // One owned, bounded fixture lifetime; no background service or persisted data.
 const deadline = setTimeout(() => server.close(), 20 * 60 * 1000);

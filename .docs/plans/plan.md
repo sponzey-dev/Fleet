@@ -1,17 +1,17 @@
 # Fleet 전체 프로젝트 계획
 
-기준일: 2026-10-27. 재정립한 [제품 정의](../product/overview.md)를 실제 개발 상태에 맞춰
-검증 가능한 사용자 결과의 순서로 완성한다. **전체 우선순위는 사용자 확정,
-P-01–04는 제한된 기능 인수 증거가 있고 P-05 이후는 후속 범위**다.
+기준일: 2026-11-22. 재정립한 [제품 정의](../product/overview.md)를 실제 개발 상태에 맞춰
+검증 가능한 사용자 결과의 순서로 완성한다. **전체 우선순위는 사용자 확정이며,
+P-01–06의 제한된 인수와 P-07의 단위 T·A-1·B-1·A-2의 범위 한정 인수를 완료했다. 다음 개발 완료 대상의 1순위는 Linux 테스트 서버다.**
 기능 목록은 [capabilities](../product/capabilities.md), 중요 선택은 [decisions](../decisions/decisions.md),
 구조/리팩토링은 [system](../architecture/system.md), 수치/측정은 [quality targets](../architecture/quality-targets.md)가 소유한다.
 
 ## 1. 계획의 기준선과 역할
 
-현재 checkout은 `6683792` / tag `v0.0.20` 기반이며 manifest도 0.0.20이다.
+현재 구현 기준선은 `d9fafd0`이며 manifest는 0.0.20이다. `v0.0.20` tag는 이전 `6683792`를 가리킨다.
 이미 구현된 연결·승인·명령·Runbook·policy/remediation·catalog 기반을 처음부터 다시 개발하지 않는다.
-대규모 미커밋 report/recovery 변경이 있으므로 작업 재개 때 source+diff digest와 현재 gate 결과를 고정한다.
-이 문서는 최신 release/npm 상태나 모든 dirty 변경의 완료를 선언하지 않는다.
+기존 report/recovery·개인 계정 변경은 현재 기준 commit에 포함됐다. 작업 재개 때 source+diff digest와 현재 gate 결과를 고정한다.
+이 문서는 최신 release/npm 상태나 모든 보고 경로의 인수 완료를 선언하지 않는다.
 
 P-01–03의 실행 계획·기록 78개는 사용자 결정에 따라
 [phase011](../../.tasks/phase011/)로 이동 보관했다. 기존 phase002–phase010은 유지했다.
@@ -24,10 +24,19 @@ Linux 3 scenario·장시간 관찰/증분 출력·catalog 승인/실행의 완�
 
 P-04의 로컬 계정·실제 HTTPS/Linux 인수·최종 회귀는
 [phase012 완료 기록](../../.tasks/phase012/state.md)에 보관했다.
-현재 실행 계획은2026-10-28의 [D-007/D-014](../decisions/decisions.md#d-007)에 따라
-[OpenBao KV v2 비밀 템플릿 실행](../../.tasks/plan.md)으로 구체화했다.
-Agent 직접 조회·AppRole/준비별 단기 인증을 확정했으며 구현·인수는 아직 실행하지 않았다.
-신뢰성 전 경로·실SecretProvider·전체 Fleet 성능·release가 완료된 것은 아니다.
+P-05는2026-10-28의 [D-007/D-014](../decisions/decisions.md#d-007)에 따른
+[OpenBao 계획](../../.tasks/phase013/plan.md)과 [완료 기록](../../.tasks/phase013/task-list.md)을 보관했다.
+Agent 직접 조회·AppRole/준비별 단기 인증·안전 파일·metadata 보고를 구현하고 OpenBao 2.7.2/HTTPS/두 Linux의 제한된 장애·교체·비노출 인수를 통과했다. 신뢰성 전 경로·전체 Fleet 성능·release 완료를 뜻하지 않는다.
+P-06 계획·기록18개는 [phase014](../../.tasks/phase014/)에 보관했다. 기존 phase002–phase013의12개 폴더와 소스는 유지한다.
+UI-002의17개 task와 로컬 인수를 완료한21개 파일은 [D-019](../decisions/decisions.md#d-019)에 따라
+[phase015](../../.tasks/phase015/)에 보관했다. P-07 A-1의
+[일반 Runbook 산출물 보고 복구](../domains/execution/features/RES-003-artifact-recovery.md)는 미배포 구현과 자동 검증,
+실제 Linux·public catalog·Admin 및 소유 자원 정리의 범위 한정 인수를 완료했다.
+완료 기록21개는 [D-020](../decisions/decisions.md#d-020)에 따라 [phase016](../../.tasks/phase016/)으로 이동 보관했다.
+P-07 B-1의 [저장소 관찰·용량 부족 시 새 실행 보호](../domains/execution/features/RES-004-storage-pressure.md)는 실제 Linux/브라우저·기본 local gate와 범위 한정 인수를 완료했다.
+완료36파일/17task·진행33개는 [phase017](../../.tasks/phase017/task-list.md)에 보관했다.
+[D-021](../decisions/decisions.md#d-021)의 [정책 수정 결과 확정·재검증 A-2](../domains/execution/features/RES-003-remediation-verification.md)는
+Linux 정상·장애 흐름, 실제 Chrome 및 기본 릴리스 검사까지 확인했다.
 
 ## 2. 확정된 진행 순서와 분할
 
@@ -42,9 +51,9 @@ Agent 직접 조회·AppRole/준비별 단기 인증을 확정했으며 구현·
 | P-02 | 긴 Job을 다시 열어 끝까지 관찰 / UI-001 | P-01의 지원 결과 경계·EXE-001 | lifecycle/복귀와 증분 비용 개선을 두 수직 단위로 분리 |
 | P-03 | Git 문서에서 검토·승인·실행·결과까지 / CAT-002 | CAT-001, EXE-001, P-02 공통 결과 viewer | pagination/선택, immutable Job 생성, 승인/관찰 회귀 |
 | P-04 | 사람별 요청자·승인자·접근 회수를 추적 / IAM-001 | local 방식·D-013 정책 확정, I-00 contract/기술 측정 | 단일 조직 identity lifecycle 인수 검증. project isolation은 별도 |
-| P-05 | 실제 secret reference로 안전하게 자동화 / SEC-002 | D-007 확정: OpenBao KV v2·Agent/AppRole·준비별 token | 현재 계획. 안전한 민감 plan/file·admission/metadata 경계부터 실제 provider/실패·교체 인수 |
+| P-05 | 실제 secret reference로 안전하게 자동화 / SEC-002 | D-007 확정: OpenBao KV v2·Agent/AppRole·준비별 token | 미배포 checkout의 제한된 실제 provider/두 Linux 인수 완료. 실행 기록은 phase013 task-list 참조 |
 | P-06 | 실제 대표 부하에서 한계·개선 효과를 설명 / QUA-001, ARC-001 | workload/harness/baseline, D-008 허용치 | 측정 → 병목 한 개씩 변경 → 동일 부하/soak 회귀 |
-| P-07 | 목표 사용 범위와 운영·복구·배포 한계를 증거로 인수 / RES-003/004, OPS/REL 회귀 | D-009 출시 지원 경계, 적용 선행 단계 | 잔여 보고·보존 성장 위험과 운영 runbook, release rehearsal |
+| P-07 | Admin 타입 품질 및 목표 사용 범위·운영·복구·배포 한계 인수 / UI-002, RES-003/004, OPS/REL | 단위T는 D-018; 단위A/B/C는 D-009 출시 지원 경계 | 독립 단위T 먼저, 이후 잔여 보고·보존 위험·운영 runbook·release rehearsal |
 | P-08 | 실제 요구가 확인된 확장 하나씩 제공 / IAM-002, EXT-* | 확장별 결정·인수 계약 | 요약 roadmap만 유지. 전체 확장 일괄 착수 아님 |
 
 위 번호는 기존 PROJECT/`.tasks/phaseNNN`의 phase 번호와 무관하다.
@@ -147,7 +156,7 @@ P-01–03의 완료 판정은 해당 source/environment의 보관 증거를 따�
 [D-015](../decisions/decisions.md#d-015)에 따라 dryRun/checkMode/apply는 provider 접근0이며,
 실제 실행도 조회 후 token 회수 성공을 확인한 뒤 파일 적용으로 넘어간다. 회수 실패는 준비 실패다.
 상세 인수는 [SEC-002](../domains/security/features/SEC-002-openbao-kv-v2.md),
-단계/검증은 [현재 개발 계획](../../.tasks/plan.md)을 따른다. 아직 실제 provider 구현/인수는 없다.
+해당 구현 단계/검증은 [보관 계획](../../.tasks/phase013/plan.md)과 [완료 기록](../../.tasks/phase013/task-list.md)을 따른다. 현재 checkout은 persistent Agent·안전 파일·body-free durable 보고를 연결했고 OpenBao 2.7.2/HTTPS/별도 두 Linux에서 승인·거절·장애·교체·중단/receipt·비노출 인수를 통과했다. 배포·전체 부하/일반 artifact 복구는 별도다.
 
 - 기능 결과: GOAL-06 / SEC-002. 승인된 reference만 해석해 template/작업을 실행한다.
 - 준비: 현재 typed SecretRef/port/resolver/Disabled/StaticTest·body omission의 characterization,
@@ -169,6 +178,8 @@ P-01–03의 완료 판정은 해당 source/environment의 보관 증거를 따�
 <a id="p-06"></a>
 ### P-06 — 전체 부하 검증과 측정 기반 최적화
 
+D-017로 실행 범위를 측정 도구·기준선/대표 부하/장시간 시험·확인된 병목1개 개선으로 확정했다. D-008의 단일 Linux VM/16Agent 실험에서 대표3회·장시간·장애와 Controller commit I/O 개선을 인수했다. p95 중앙값8.589→3.429초와 고정 회귀·정확성 기준의 [실측 결과](../../docs/load-performance.md)를 남겼다. [phase014 개발 계획](../../.tasks/phase014/plan.md)과 완료 task가 실행·정리 증거를 소유하며, 더 큰 운영 규모·SLA는 후속 결정 범위다.
+
 - 기능 결과: GOAL-06 / QUA-001, 필요한 ARC-001. [QUA-AC-01–04](../architecture/quality-targets.md).
 - 준비: hardware/OS/store/build/network, Agent/동시 작업/총 작업/출력 크기·기간을 고정한 harness.
   기존 catalog deterministic/timing gate를 재사용하되 fleet gate의 대체로 쓰지 않는다.
@@ -183,18 +194,46 @@ P-01–03의 완료 판정은 해당 source/environment의 보관 증거를 따�
 <a id="p-07"></a>
 ### P-07 — 지원 범위·운영 위험·release 인수
 
+독립 단위T / UI-002는 로컬 인수를 완료했다. 고정 compiler로 browser/Node 전체 strict0과 독립 API 검사를 수행하고, 실패/회복·CI/publish dependency·새 공식 binary/실제 Controller 자산·native browser·전체 local gate와 정리를 검증했다. 원격 workflow 실행과 전체 P-07 출시 인수는 별도다. 착수 전 기준선과 검사 방법은 [release gate](../../docs/release-gate.md), 상세 상태·증거는 [phase015](../../.tasks/phase015/task-list.md)가 소유한다.
+
+[D-018](../decisions/decisions.md#d-018)에 따라 **독립 단위T / UI-002**를 아래 A/B/C보다 먼저 인수하는 순서를 유지한다.
+현재 화면·기능·API를 유지하며 전체26개 검사 대상과 신규 source의 실제 strict 오류0,
+로컬·CI·출시 전 검사 연결과 실패 전파를 인수한다. 상세 기준은
+[TYP-AC-01–06](../architecture/quality-targets.md#ui-002), 당시 실행 순서는 [보관 계획](../../.tasks/phase015/plan.md)이 소유한다.
+타입·API 경계 → DOM/state → 실행 환경별 보조 fixture → 자동 gate → 실제 화면/회귀/정리로 나누며
+검사 강도·범위를 낮추거나 error suppression으로0건을 만들지 않는다. 단위T의 완료는 아래 A/B/C 인수나 출시 완료가 아니다.
+실행 환경은 browser-console 도구를 포함한 import graph로 구분하고, source/dist뿐 아니라
+실제 새 Controller binary가 제공하는 정적 자산도 대조한다. 자세한 실패 matrix와 자산 계약은 TYP-AC-01–06을 따른다.
+
 이 단계는 모든 장기 확장을 완성하는 단계가 아니다. 목표 사용 환경에 필요한 위험을 닫거나
 제한·미지원으로 명시하는 단계다. 중간 단계별 release 여부/버전은 사용자가 별도 결정한다.
 
 - 결과: RES-003/004와 OPS-001/REL-001의 운영 계약을 실제 지원 범위와 일치시킨다.
-- 준비: D-009로 artifact pre-inbox, Drift execution recovery, direct one-shot, Postgres startup/recovery,
+- 단위A/B/C 준비: D-009로 artifact pre-inbox, Drift execution recovery, direct one-shot, Postgres startup/recovery,
   ACK cleanup 후 과거 backup 한계, journal/inbox/receipt/nonce 성장의 출시 영향과 우선순위를 판단한다.
   미지원 경로 차단/명시 제한 또는 경로별 구현 중 선택하고 계획을 갱신한다.
+- 완료된 단위 A-1 / D-019: 일반 템플릿 Runbook의 artifact pre-inbox 보고 복구를 연결했다.
+  기존 한도 내 실행 전 검증·durable admission/start·output/final journal·exact replay와 제한된 late disposition을 인수한다.
+  [ART-AC-00–09](../domains/execution/features/RES-003-artifact-recovery.md#acceptance)와 [보관 개발 계획](../../.tasks/phase016/plan.md)을 따른다. 일반 report journal·exact replay·late disposition의 미배포 구현과 자동·실제 Linux/API/Admin 인수 및 소유 자원 정리를 완료했다.
+  Drift/one-shot/remediation/Postgres·보존/자동삭제와 단위B/C·전체 출시는 이번 범위에 포함하지 않는다.
 - 단위 A: 지원 task/report matrix 및 crash-point fixture. artifact body/journal quota·file/DB orphan,
   evidence와 final receipt의 독립성, 중단 실행 정책을 해당 경로 착수 전에 상세화한다.
 - 단위 B: storage growth 측정, disk-full/기동 비용/retention 영향, operator 관찰·용량 계획·복구 절차.
   안전한 replay cutoff 결정 없이 tombstone/nonce TTL/purge를 추가하지 않는다.
-- 단위 C: HTTPS 설치·systemd·backup/restore/이전 schema·signing rollout·release archive/npm wrapper
+- 완료된 단위 B-1 / D-020: 실제 Fleet 저장 경로의 사용량·가용 공간·증가량을 관찰하고 부족/측정 실패 시
+  새 접수·dispatch·첫 실행만 막는다. 진행 중 작업·보고 재전송·취소·receipt 정리는 이 보호 장치로 막지 않는다.
+  대기 작업은 회복 후 기존 승인·기한 안의 첫 실행만 허용하고 거절/종료 작업은 자동 재실행하지 않는다.
+  [STO-AC-00–09](../domains/execution/features/RES-004-storage-pressure.md#acceptance)와 [보관 개발 계획](../../.tasks/phase017/plan.md)을 따른다.
+  S-00의 격리 측정으로 임계값·주기·자원 예산을 먼저 고정했고 실제 수집·보호·운영 조회를 구현했다. 자동 삭제·cutoff·전체 SLA/출시는 포함하지 않는다.
+- 완료된 단위 A-2 / D-021: 승인된 remediation Runbook의 실제 v2 final을 수정 요청과 원자 확정하고,
+  durable 성공에서 재검증 하나를 생성해 성공한 verification Job/Task의 정확히 연결된 compliant evidence로 원래 위반만 해결한다. 초 단위 저장 timestamp의 동초 equality는 허용한다.
+  단절/재시작·중복·공간 부족·취소를 포함하며, 적격 canceled/G2 late는 종료 상태/산출물 보존·새 검증0의
+  무효과 확인만 허용한다. [RMV-AC-00–09](../domains/execution/features/RES-003-remediation-verification.md#acceptance)와
+  [최종 인수 기록](../../.tasks/phase018/task0014-0001.md)에 실제 결과가 있다.
+  Drift 실행 자체의 복구·one-shot·PG·자동 삭제/재실행·전체 출시를 포함하지 않는다.
+- 단위 C의 첫 관문인 Ubuntu 24.04 x86_64/systemd/SQLite 인수를 완료했다. GitHub 카탈로그 잔여 실행 시험은 이번 범위에서 제외했다. 설치·운영 흐름·재부팅·복원·정리의
+  합격 기준은 [Linux 인수 계획](../../.tasks/phase019/plan.md)이 소유한다.
+- 단위 C 전체 범위: HTTPS 설치·systemd·backup/restore/이전 schema·signing rollout·release archive/npm wrapper
   rehearsal, 정확한 version/source/platform digest·rollback. release는 실제 요청 시 별도 실행한다.
 - 예정 사례: `OPS-AC-01` previous-data restore/migration 보존·newer-schema 거절;
   `OPS-AC-02` disk-full/보존 증가에도 성공 위조·무단 삭제·무한 작업 없음;
@@ -255,5 +294,4 @@ API/wire/schema/permission/storage 변경은 각 소유 문서·schema/client/so
 | 기존 결과 신뢰성 계획 | RES-001/002 P-01, residual RES-003/004 P-07. task056의 실제 진행은 유지 |
 | 초기 PROJECT roadmap/상업 제안 | 구현된 부분은 기반 회귀, 미지원/확장은 P-08, edition/일정은 D-010 미정 |
 
-P-04는 완료 기록을 보관했고 현재 다음 범위는 P-05의 OpenBao KV v2다.
-D-007/D-014를 따른 S-00 contract·격리 조건부터 시작하며, 전체 부하 허용치 D-008과 출시 경계 D-009는 각 후속 단계에서 결정한다.
+P-04 완료 기록은 보관했고 P-05의 제한된 OpenBao KV v2 인수도 현재 checkout에서 완료했다. P-06은 phase014, UI-002는 phase015, 일반 Runbook A-1은 phase016, 저장소 보호 B-1은 phase017에 범위 한정 인수 기록을 보관했다. 정책 수정 결과·재검증 A-2의 범위 한정 인수도 완료했다. GitHub를 제외한 격리 Linux 인수도 완료했다. D-009의 다른 복구·장기 보존·전체 출시 경계는 후속에 남는다.

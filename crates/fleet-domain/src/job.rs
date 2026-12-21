@@ -917,6 +917,7 @@ pub enum JobError {
     UnsignedTask,
     TargetAgentMismatch,
     InvalidTimeout,
+    InvalidTaskSigningContext,
     ApprovalExpiryMustBeFuture,
     ExpiredApproval,
     ApprovalNotExpired,
@@ -937,6 +938,9 @@ impl Display for JobError {
             Self::ExpiredTask => write!(f, "task envelope is expired"),
             Self::UnsignedTask => write!(f, "task envelope is unsigned"),
             Self::TargetAgentMismatch => write!(f, "task envelope target agent mismatch"),
+            Self::InvalidTaskSigningContext => {
+                write!(f, "task signing context is outside the wire range")
+            }
             Self::InvalidTimeout => write!(f, "task timeout must be greater than zero"),
             Self::ApprovalExpiryMustBeFuture => write!(f, "approval expiry must be in the future"),
             Self::ExpiredApproval => write!(f, "approval request is expired"),

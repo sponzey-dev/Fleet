@@ -14,7 +14,24 @@ ad hoc으로 추가하지 않도록 하는 것이다.
 
 현재 production-ready 기본 store는 SQLite다.
 
+파일 pager는 bundled SQLite 3.51.3 이상을 요구한다. 이는
+[WAL-reset 결함 수정](https://www.sqlite.org/wal.html#walreset)을 포함하는 하한이며,
+`FULL`은 매 commit의 동기화를 유지한다. `rusqlite`의 `fallible_uint`는 기존 unsigned
+SQL 변환의 범위 검사 contract를 보존하기 위해 명시적으로 활성화한다. 이 변경은
+Fleet schema version, wire version, report/receipt transaction 경계를 바꾸지 않는다.
+
+Unix CLI의 Controller는 SIGINT·SIGTERM을 기존 서버 shutdown callback으로 전달하고
+종료 시 signal 등록을 해제한다. 정상 종료 뒤 마지막 DB 연결이 닫히며 WAL checkpoint가
+완료되어 기존 immutable snapshot 검사와 백업을 사용할 수 있다. 강제 종료·장애 뒤 남은
+WAL/SHM/journal을 직접 삭제하지 않는다. Controller를 다시 시작해 SQLite 복구를 거친 뒤
+정상 종료한다. dirty-sidecar 백업 거절과 newer-schema 거절은 유지한다. 이전 binary로
+되돌릴 때도 모든 writer를 멈추고 검증된 quiescent backup을 사용한다.
+
 - 기본 controller DB는 data directory 아래 `controller/fleet.db`에 둔다.
+- Controller의 파일 DB는 로컬 파일시스템에서 WAL과 명시적인 `synchronous=FULL`을 사용한다.
+  schema 검증·migration이 끝난 bootstrap에서 한 번 설정하고 실제 적용값을 확인한다.
+  SQLite 기본 automatic checkpoint(1000 pages)를 유지하며, Agent의 별도 journal은
+  기존 DELETE/FULL/exclusive 정책을 유지한다. 네트워크 파일시스템이나 HA 지원을 뜻하지 않는다.
 - `fleet controller start --db sqlite://...`로 SQLite DB 경로를 bootstrap 시점에 명시할 수 있다.
 - `postgres://...`와 `postgresql://...` URL은 typed `DatabaseSettings`에서
   Postgres backend로 분류된다. `fleet-controller --features postgres`에서는
@@ -103,10 +120,9 @@ Reason:
 - Remote object storage introduces credential source, TLS trust, endpoint
   policy, retry/backoff, and object-store consistency decisions that must not
   be hidden inside request handlers or mutable global state.
-- Phase 5 still owns SecretProvider-backed rendering and broader secret
-  lifecycle work. Until that boundary exists, adding a concrete S3 SDK adapter
-  would either hard-code startup secrets into a low-level adapter or invent a
-  storage-specific secret path.
+- SEC-002 implements scoped OpenBao-backed rendering. S3 credentials and the broader
+  object lifecycle still require their own boundary and acceptance; that provider path
+  does not authorize hard-coded storage credentials or an implicit S3 adapter.
 
 Required adapter design:
 
@@ -359,8 +375,8 @@ transaction을 연다.
 | dispatch claim release | `release_assignment_dispatch_claim` | send failure 후 `dispatched -> queued`만 허용한다. rejected/succeeded/failed/canceled/expired 같은 terminal 상태는 requeue하지 않는다. | active WebSocket send 성공을 accepted/started로 간주하지 않는다. |
 | remediation execution transition | `persist_remediation_execution_transition` | authenticated task event의 Agent/Job/Task owner를 transaction 안에서 확인하고 assignment transition, matching remediation lifecycle transition, Policy audit을 하나의 SQLite/Postgres transaction으로 commit한다. missing/terminal assignment와 late/duplicate remediation transition은 false/no-op이며, supplied remediation/audit write가 실패하면 assignment도 rollback한다. | WebSocket event 자체는 authority가 아니며 persisted task assignment owner와 remediation Job correlation만 canonical input이다. |
 | remediation verification Job create/recovery | `save_remediation_verification_job` + `list_pending_remediation_verification_recovery` | successful remediation 뒤 signed drift Job, single-target assignment, v19 one-to-one correlation, Policy audit을 하나의 SQLite/Postgres transaction으로 commit한다. duplicate correlation은 existing Job id를 반환하고 새 assignment/audit을 만들지 않으며, Job 또는 assignment insert 실패는 모든 새 row를 rollback한다. Controller bootstrap은 listener bind 전 correlation 없는 `succeeded_pending_verify` row를 최대 100개만 조회해 같은 create use case로 수렴시킨다. policy/version/execution Job을 검증할 수 없는 legacy row는 dispatch하지 않고 identifier와 reason code만 담은 `remediation_verification_recovery_skipped` audit을 남긴다. | Controller는 commit 뒤에만 dispatch를 시도한다. disconnected agent는 queued assignment를 유지한다. recovery는 startup 한 번만 실행하며 periodic retry/HA claim은 제공하지 않는다. |
-| remediation verification resolution | `resolve_remediation_verification_evidence` | successful verification assignment와 remediation execution completion 뒤의 compliant evidence가 모두 있을 때 remediation status, origin drift의 `resolved_at`/`resolution_job_id`, Policy audit을 하나의 SQLite/Postgres transaction으로 commit한다. evidence row는 typed id, agent, verification job/task, policy/version, `remediation_verification` purpose와 compliant status를 transaction 안에서 다시 확인한다. missing/mismatched/stale/noncompliant evidence와 missing origin은 no-op 또는 rollback이며 unrelated/latest drift를 갱신하지 않는다. | report와 final result의 delivery order는 Controller가 두 persisted records를 재조회해 수렴시킨다. verification task completion은 success guard이며 freshness timestamp가 아니다. |
-| remediation verification resolution recovery | `list_pending_remediation_verification_resolutions` | Controller bootstrap은 listener bind 전에 최대 100개의 persisted candidate만 조회한다. 성공한 verification assignment, 같은 Agent의 성공 remediation assignment와 completion time, fresh compliant evidence, exact policy/version/purpose, unresolved origin이 모두 일치해야 하며 기존 resolution use case가 다시 검증하고 remediation/origin/audit을 원자 commit한다. | 한 번의 startup scan이며 periodic retry/HA claim은 없다. 배치 초과분은 다음 시작 때 재조회한다. 후보 조회만으로 상태를 바꾸지 않는다. |
+| remediation verification resolution | `resolve_remediation_verification_evidence` | successful execution·verification assignment와 verification Job/Task에 정확히 연결된 compliant evidence가 있을 때 remediation status, origin drift의 `resolved_at`/`resolution_job_id`, Policy audit을 하나의 SQLite/Postgres transaction으로 commit한다. verification Job `created_at`과 evidence `checked_at`은 execution completion보다 빠르면 안 된다. evidence row, 양쪽 assignment, Agent, verification job/task, policy/version, purpose와 compliant status를 transaction 안에서 다시 확인한다. missing/mismatched/noncompliant/stale evidence와 missing origin은 no-op 또는 rollback이며 unrelated/latest drift를 갱신하지 않는다. | report와 final result의 delivery order는 Controller가 persisted records를 재조회해 수렴시킨다. v2 evidence body는 timestamp를 싣지 않고 Controller가 report receive time을 `checked_at`으로 기록한다. 저장 timestamp는 초 단위이므로 Job 생성·execution 완료·evidence checked_at의 동초 equality를 허용한다. |
+| remediation verification resolution recovery | `list_pending_remediation_verification_resolutions` | Controller bootstrap은 listener bind 전에 최대 100개의 persisted candidate만 조회한다. 성공한 verification assignment, 같은 Agent의 성공 remediation assignment와 completion time, execution completion 시각보다 빠르지 않은 verification Job/evidence, exact correlated compliant evidence/policy/version/purpose, unresolved origin이 모두 일치해야 하며 기존 resolution use case가 다시 검증하고 remediation/origin/audit을 원자 commit한다. | 한 번의 startup scan이며 periodic retry/HA claim은 없다. 배치 초과분은 다음 시작 때 재조회한다. 후보 조회만으로 상태를 바꾸지 않는다. 저장 timestamp가 초 단위이므로 Job/evidence의 동초 equality를 허용한다. |
 | scheduled drift worker | `due_scheduled_drift_checks` + `record_scheduled_drift_check` | 현재는 단일 controller worker 기준으로 due list 조회 후 job 생성과 schedule update를 순차 수행한다. | HA-safe claim/lease는 아직 없으며 Phase 10 전까지 multi-controller 중복 실행 가능성을 지원 상태로 표현하지 않는다. |
 | retention cleanup | `cleanup_retention` | dry-run은 count만 수행하고 삭제하지 않는다. 실제 cleanup은 output/facts/metrics/agent-log row만 artifact type별 cutoff로 삭제한다. Audit과 report inbox/receipt는 삭제 대상이 아니다. | HA-safe retention lease는 Phase 10 작업이다. |
 
@@ -374,6 +390,64 @@ transaction을 연다.
 | Controller task assignment | 별도 replay-tombstone quota 없음. | assignment nonce는 unique이며 현재 output retention 대상이 아니다. | 이 데이터의 수명/정리는 report retention과 별도로 정해야 한다. |
 
 따라서 output retention은 raw output row만 제거하며 committed inbox tombstone와 receipt를 남겨 exact replay가 output을 부활시키지 못하게 한다. 회귀 test `output_retention_keeps_committed_report_tombstone_and_receipt_without_resurrecting_output`은 cleanup 후 tombstone/receipt의 유지, exact replay 재처리 무효과와 output row 미복원을 고정한다. 지금은 무기한 replay guard를 자르는 안전한 cutoff contract가 없으므로 TTL/purge/nonce compaction을 적용하지 않는다. 장기 운영에서의 committed row·nonce 파일 성장은 알려진 저장/성능 한계다. bounded retention 설계는 duplicate report 거부 기한, Controller restore/backup, Agent offline 최대 기간, nonce 재사용 방지와 operator 데이터 손실 승인을 먼저 정해야 한다. 수치화된 운영 최대치나 성능 SLA는 아직 없다.
+
+### 저장소 관찰과 새 실행 보호 — 범위 한정 인수
+
+[D-020 / RES-004](../.docs/domains/execution/features/RES-004-storage-pressure.md)의 첫 단위는 실제 Fleet
+data/artifact/journal/nonce 경로의 사용량·가용 공간·증가량과 새 실행 보호다. 기존 논리 quota를 물리 공간 예약으로
+취급하지 않는다. 가용 공간이 부족하거나 측정할 수 없으면 새 Job 접수·dispatch·Agent 첫 실행만 차단하고,
+진행 중 작업·보고 재전송·취소·exact receipt 정리는 이 보호 장치로 막지 않는다.
+임계값·측정 주기·자원 예산은 구현 전 격리 측정으로 고정했다. 관찰·새 실행 보호·API/CLI/화면은 구현했으며 실제 Linux/브라우저 검증을 통과했다. 기본 local gate·범위 한정 인수를 통과했다. 위 저장/retention 계약과 보존 데이터는 바꾸지 않았다.
+새 자동 삭제·TTL/purge·nonce compaction이나 모든 write 성공 보장은 포함하지 않는다.
+
+미출시 Command·직접 Runbook/Drift·카탈로그 Runbook 접수 및 Job을 만드는 remediation 승인에 fresh capacity 검사를 연결했다. 최신 권한 뒤 transaction의 효과 저장 전과
+최종 commit 전에 같은 관찰을 정밀 시각으로 다시 판단하며, 오래됨/부족/불가는 생성 bundle 전체를 거절한다.
+예약/trusted Drift 생성도 필수 canonical guard와 SQLite immediate/PG transaction을 사용한다. 부족/불가에서는 due schedule을 넘기거나 신규 생성 audit를 쓰지 않는다. 회복 뒤 기존 grace/target/서명 기한 규칙으로 첫 Job을 생성하며, terminal 작업을 다시 실행하지 않는다. 예약 worker는 store lock 밖에서 fresh probe를 끝내고 blocking pass를 소유·join하며, 종료 중 lock 대기 뒤에도 새 생성을 거절한다.
+이미 durable한 `succeeded_pending_verify` intent의 검증 Job도 같은 retained guard를 필수 composite port로 전달한다.
+기존 correlation 재조회는 guard를 호출하지 않으며, 새 Job/target/할당/correlation/audit는 모두 commit되거나 모두 rollback된다.
+부족/불가/stale는 intent를 그대로 두고 유예하며 listener 시작이나 기존 결과/receipt 처리를 실패시키지 않는다.
+결과 저장 뒤 알림은 coalesced hint이고 durable queue가 아니다. 별도 owned worker가 알림과 기존 recovery 간격30초의 bounded pass로
+다시 조회하며, `(created_at,id)` cursor는 process-local이다. 주기 pass는 invalid legacy를 보존한 채 다음 page로 진행하고,
+skip audit는 기존 startup pass에서만 남긴다. 공간 부족 시 cursor를 넘기지 않고, wrap/restart에서 기존 row를 다시 고려한다.
+새 검증 Job만 생성하며 원래 remediation을 다시 실행하지 않는다. 진행 중인 remediation v2 final 전이는 연결했으며 늦은 보고를 비롯한 전체 인수는 진행 중이다.
+dispatch에는 retained capacity와 precise clock을 주입해 claim 전/실제 send 전에 확인하는 첫 연결을 했다.
+부족/불가/stale는 queued 유예이며, claim 뒤 유예/만료는 send 전에 claim을 해제한다. 기존 만료 정리는 이 신규 실행 guard로 막지 않는다.
+first claim의 required Store port도 연결했다. SQLite immediate/PG row-lock transaction 안에서 현재 Job/Assignment·Agent 차단 여부와 원래 대상/nonce/서명/시간 binding을 다시 읽고, 효과 전·commit 전에 retained capacity와 실제 기한을 확인한다. final 거절은 전 assignment column을 rollback하며 기존 claim/terminal은 새 admission을 호출하지 않는다. Agent의 DB online/offline은 socket liveness의 근거로 사용하지 않는다.
+새 task enqueue는 Registry lock 안에서 현재 인증 session의 `fleet_storage.profile=fleet_storage_v1` 지원을 다시 확인한다.
+새 등록·교체는 Unknown으로 시작하며, 현재 연결의 누락/잘못된/미지원 metrics 선언은 기존 지원을 지운다. 과거 DB metrics와 옛 connection은 지원 근거가 아니다.
+호환성 유예는 queued로 남기며, claim 뒤 교체되면 보내지 않은 claim만 해제한다. 승인·대상·nonce·서명·원래 기한을 바꾸거나 terminal을 되살리지 않는다.
+유효한 현재 선언 뒤 해당 Agent를 대상으로 bounded dispatch를 깨워, 다른 미지원 Agent가 global pending page를 채워도 첫 전송을 재개한다. 결과·receipt·취소·trust 제어의 기존 전송은 이 profile 검사로 막지 않는다.
+Agent의 실제 persistent runtime 선언과 연결별 Controller 지원 확인·첫 실행 보호도 연결했다. 보호된 GET `/api/storage`는 cache만 읽으며 Agent metrics에도 정밀 문자열 진단을 전달한다. 고정 component와 snapshot별 volume alias만 공개하고 사용량/가용 공간/논리 journal quota 및 집계 품질/신선도를 분리한다. raw device·file identity·private path를 노출하거나 새 probe/connection을 만들지 않는다. Agent 최신 HTTP 진단에는 strict decode와 read-time ageing을 연결했다. DB 원본·paged history는 보존하고 보고된 제한을 정상으로 올리지 않는다. 읽기 전용 CLI와 기존 Overview/Agent panel도 연결했으며 실제 Linux/브라우저 검증은 통과했고 기본 local gate·범위 한정 인수를 통과했다. 논리 journal 집계는 미완료 journal 작업이 있으면 유예하지만, 완료된 replay 응답이 아직 queue permit을 보유한다는 이유만으로 집계를 막지는 않는다. 동일 bounded worker/100ms wait·기존 permit 한도를 사용하며 별도 SQLite connection은 만들지 않는다.
+
+Agent journal 기반에는 필수 `admit_new_execution`/`start_new_execution` port와 기존 exclusive worker의 bounded 전달을 추가했다.
+SQLite는 새 admission/start 효과 전과 commit 전에 retained 순수 guard를 확인한다. exact 기존 owner는 새 admission guard를 호출하지 않고,
+잘못된 재시작은 기존 transition 오류로 거절한다. 알려진 report floor·final reserve·nonce/envelope binding과 기존 보고 bytes는 보존한다.
+`JournalError::StoragePressure`는 새로운 실행 거절이며 write 성공/실패를 대신하지 않는다. physical probe는 이 transaction/worker 밖의 caller 책임이다.
+persistent Command adapter는 fresh capacity-only probe를 journal lock 밖에서 얻어 이 port를 소비하며, durable ACK/Started 보고 대기 뒤 process spawn 직전에 retained sample과 원래 expiry를 다시 확인한다.
+새 admission 전 부족은 기존 `local_policy` TaskRejected로 저장한다. 이미 신규 admission을 기록한 뒤 start/첫 효과 전 거절은 host를 실행하지 않고 실패 final로 닫는다.
+저장 확인이 실패/불확실하면 성공을 위조하지 않고 오류를 반환한다. 같은 기존 owner는 새 보고 없이 기존 bytes/ID를 유지하며, process가 시작한 뒤에는 이 guard로 output/final/cancel을 막지 않는다.
+일반/secret Runbook도 같은 guarded admission/start를 사용한다. secret 준비 전에 초기 검사를 끝내며, 알려진 report floor와 final reserve는 그대로다.
+준비/provider I/O 뒤 실제 executor 호출 전에는 새 capacity-only sample과 원래 expiry를 확인한다. 오래된 준비 전 sample을 host 효과의 권한으로 쓰지 않는다.
+Drift는 첫 probe 전과 Started 보고 대기 뒤 local guard를 확인하며, 이 연결로 새 execution journal/recovery 지원을 추가하지 않는다.
+실제 메시지 진입도 같은 exclusive journal worker의 단건 readonly 조회로 retained execution을 먼저 구분한다.
+저장된 envelope/nonce digest와 전체 signed 입력이 같으면 기존 owner/report를 그대로 두고 새 Replay 거절을 만들지 않는다. 충돌/조회 실패는 없는 row로 간주하지 않는다.
+현재 전달의 process-local task/delivery digest 한 쌍은 busy/종료 handoff의 exact duplicate만 구분하며 canonical replay authority가 아니다.
+기존 exact final receipt는 완료 execution row와 final report를 정리한다. 이 SQL/보존 규칙은 바꾸지 않았으며 이후 재전달은 영구 nonce로 실행을 막는다. 정리한 이전 final을 재구성하지 않는다.
+Agent의 실제 profile 선언과 상대 Controller 지원 확인은 연결했다. HTTP identity의 비민감 implementation profile만 분리해 검사하며 누락/invalid/중복/미지원이면 새 실행만 거절한다. 연결마다 지원을 reset하고 인증·journal binding 뒤 활성화한다. exact retained owner·보고/receipt는 이 검사로 막지 않는다. 전체 인수는 후속이며 schema/복구/보존 지원을 확대하지 않았다.
+
+Agent의 내부 논리 사용량 조회는 기존 exclusive journal worker에서 readonly 요청으로 처리한다.
+reports/executions를 각각 최대4,096행으로 확인한 뒤 기존 accounting을 읽으며, 더 큰 기존 데이터는
+관찰 불가로 보고하고 삭제하지 않는다. 이 조회는 보고 body를 해석하거나 별도 SQLite connection을 만들지 않는다.
+
+물리 가용 공간은 실제 설정 경로의 `statvfs`와 전후 metadata로 관찰한다. 관리 중인 SQLite 파일을
+별도 FD로 열었다 닫지 않는다. Unix에서는 이런 `close`가 기존 SQLite connection의 프로세스 잠금을
+해제할 수 있기 때문이다. 부모 경로로 다른 volume을 대신하지 않으며, 경로 교체가 관찰되면 불가로 처리한다.
+이는 원자적 mount snapshot이나 공간 예약을 보장하지 않는다.
+
+local artifact root는 첫 산출물 저장 때 생성될 수 있다. 아직 없는 root의 가용 공간은 확인된
+직접 부모 directory에서 측정하고, 사용량은 `present=false`,0 bytes·세대 없음으로 표시한다.
+부모 부재/권한 오류/심볼릭 링크를 정상으로 대체하거나 root disk로 되돌리지 않는다.
+이미 존재하는 root는 그 경로 자체의 filesystem을 측정한다. 관찰 작업이 directory를 만들지는 않는다.
 
 검증 기준:
 
@@ -711,18 +785,21 @@ Post-MVP schema 변경 후보와 실행 phase:
 `fleet-domain::delivery`에는 보고 전체 소유권(controller/agent/job/task/report)과 digest ACK 일치,
 count/byte 한도 및 최종 결과 예약 공간 규칙이 있다. 저장 adapter는 용량 확인과 append를 같은
 transaction으로 수행해야 한다. Persistent Agent runtime은 TaskAck, TaskStarted, TaskRejected,
-DriftCheck evidence와 its separate terminal result, 그리고 Command/no-artifact Runbook stdout/stderr에
-이 경계를 사용한다. No-artifact Command/Runbook final result도 같은 journal 경로에 있다.
+DriftCheck evidence와 its separate terminal result, 그리고 Command/일반 Runbook stdout/stderr에
+이 경계를 사용한다. Plain template 산출물을 포함한 일반 Runbook final도 같은 journal 경로에 있다.
 DriftEvidence는 observation만 기록하며 TaskResult를 완료하지 않는다. Persistent DriftCheck의
-terminal `final_result`는 별도 status/effect/receipt를 가진다. Artifact-bearing Runbook final은
-Controller의 v2 effect/receipt 경로에 연결됐지만 Agent journal 저장·재전송은 아직 지원하지
-않는다. TaskAck/TaskStarted/TaskRejected 이외 lifecycle report도 Agent durable path 밖이다.
+terminal `final_result`는 별도 status/effect/receipt를 가진다. 일반 artifact final은 Agent에 exact bytes로
+저장한 뒤 Controller의 v2 effect/receipt 경로로 재전송한다. 비밀 Runbook은 기존 body-free 경계를 유지한다. TaskAck/TaskStarted/TaskRejected 이외 lifecycle report도 Agent durable path 밖이다.
+
+SQLite는 단발성 DriftCheck의 Agent, Job, Assignment 소유권과 등록 정책 연결 정보가 비어 있는지
+확인한 뒤 독립 관찰, 감사 이벤트와 inbox 완료를 한 트랜잭션으로 저장한다. 독립 관찰의 정책 연결
+열은 모두 비어 있으며 같은 inbox 키와 본문의 재전송에는 저장된 확인서를 재사용한다.
 
 ### Agent journal and persistent report delivery
 
 `fleet_application::delivery` owns report/execution repository contracts and queue/confirmation/admission/start use cases.
-`fleet_store::agent_journal::SqliteAgentJournal` implements a separate local schema v4, not Controller
-schema v26. It stores exact report bytes, ownership identifiers, class, SHA-256 digest and logical byte
+`fleet_store::agent_journal::SqliteAgentJournal` implements a separate local schema v5, not Controller
+schema v28. It stores exact report bytes, ownership identifiers, class, SHA-256 digest and logical byte
 accounting. Same key/body/class is a duplicate; changed content conflicts without overwriting the row.
 
 Schema v2 adds `executions`; schema v3 adds durable stdout/stderr committed sequence counts and
@@ -735,7 +812,7 @@ final reservation available; an unrelated final/rejection report cannot spend th
 journal with a `StartIntent` active cannot prove whether earlier output reports were already ACK-cleaned,
 so the v3 migration fails closed without mutation until that task finishes under the existing Agent.
 
-For persistent WebSocket Command and no-artifact Runbook, the runtime order is signature/target/expiry
+For persistent WebSocket Command and ordinary Runbook (including template artifacts), the runtime order is signature/target/expiry
 verification and durable nonce consumption → admission commit → start-intent commit → TaskAck/TaskStarted
 reports → host effects → final report and completion in one commit.
 A consumed nonce stays consumed if admission fails. A duplicate admission is observation only, not
@@ -758,7 +835,7 @@ not enqueue success, is the completion barrier. A timed-out/dropped ticket does 
 the write may still commit, so retry must reuse its identity. Closing the owner refuses all clients,
 drains accepted work and joins. An OS-stalled disk operation cannot safely be detached; shutdown waits
 for that operation. The CLI owns this worker for the persistent session runtime and uses it to commit
-TaskAck, TaskStarted, TaskRejected, and persistent Command/no-artifact Runbook output before sending reports and to acknowledge verified stored receipts.
+TaskAck, TaskStarted, TaskRejected, and persistent Command/ordinary Runbook output before sending reports and to acknowledge verified stored receipts.
 Within a delivery tick, Lifecycle reports precede Output and FinalResult reports; exact report keys
 provide deterministic ordering within a class. Receipt cleanup also filters any older bounded scan
 snapshot that completes after its report has already been acknowledged, so deleted rows are not
@@ -780,6 +857,40 @@ reintroduced into the reconnect send queue.
   nonce and currently appends indefinitely. It is not covered by the Agent journal report/byte quota;
   startup loads all records into memory. There is no safe compaction/cutoff contract yet.
 
+### Ordinary template artifact report journal
+
+[D-019 / RES-003](../.docs/domains/execution/features/RES-003-artifact-recovery.md) connects the existing
+persistent Agent journal to plain template artifacts. Whole-Runbook preflight uses bounded rendering
+and JSON encoding, stable artifact IDs, and the actual final-report key/accounting overhead before
+any host effect. The existing limits remain: report body4MiB, journal4096reports/64MiB,
+final reserve4reports/4MiB and worker request8MiB. Zero-byte artifact bodies remain invalid.
+Ordinary templates use this derived report budget; the separate secret-template cap is unchanged.
+
+Admission checks a transient known non-final count/byte floor (ACK, Started and step summaries)
+against current usage in the same SQLite transaction as execution admission. This adds no persistent
+reservation or new capacity setting. Unknown runtime output, concurrent reporting and actual disk
+writes can still fail; committed output prefixes remain intact and no success result is invented.
+An admission/preflight failure changes no host file. A consumed nonce stays consumed.
+
+Output is committed before send. Artifact IDs, body bytes, checksums and final output counts are
+encoded into the journal; final insertion and execution completion commit together. Reopen/reconnect
+replays those exact bytes without reopening the destination, rerendering or rerunning a primitive.
+A crash/write failure after host effects but before final commit keeps the start intent and produces
+an outcome-unknown result on recovery. Final ACK removes only its report/completion metadata;
+unACKed output remains. This does not add TTL/purge, nonce compaction, at-rest encryption, recovery
+of ACK-deleted reports from an older backup, or a guarantee to capture every execution byte.
+
+The Controller defers local artifact preparation until its immediate transaction has checked canonical
+Job/Assignment ownership, profile, output coverage and terminal state. The bounded local put performs
+no network await. Exact committed duplicates skip preparation. For canonical non-secret ordinary
+Runbooks, including eligible dispatched remediation executions, matching late finals after `failed/execution_outcome_unknown` or a
+previously dispatched cancellation commit only a digest tombstone/redacted audit and clear inbox
+body bytes; they publish no late artifact and never change terminal status/reason. A signed current-epoch
+`stored` receipt follows that commit. Other terminal states, wrong owners/digests and invalid or
+secret-bearing bodies remain fail-closed. Immutable same-ID retries recover normal put/DB faults;
+filesystem publication and SQLite commit are still separate durability boundaries and orphan cleanup
+is not implemented. Schemas remain Agent5/Controller28, with existing migration/restore safeguards.
+
 ### Controller assignment execution-outcome recovery
 
 The SQLite store exposes a bounded recovery adapter for active `dispatched`, `accepted`, and
@@ -792,8 +903,9 @@ invalid-timeout rows.
 For each candidate, SQLite conditionally compares its observed Assignment status, dispatch time,
 Job identity, and stored timeout again inside `BEGIN IMMEDIATE`. A still-active row becomes
 `failed` with only the typed `execution_outcome_unknown` reason. Assignment status, recomputed Job
-aggregate, and redacted Job audit commit together. A concurrent terminal transition is preserved;
-any failure in the transaction rolls all three effects back. Repeated scans do not create another
+aggregate, and redacted Job audit commit together. For an associated remediation, its prepared failed
+transition and Policy audit join that transaction. A concurrent terminal transition is preserved;
+any failure rolls the transaction back. Repeated scans do not create another
 transition or audit, and recovery never replays a task.
 
 The Controller executes one bounded pass before binding its listener and then runs another pass
@@ -808,14 +920,21 @@ The persistent Command and no-artifact Runbook CLI paths connect admission/start
 process-bootstrap recovery to the journal worker. Runbook output/final result uses commit-before-send,
 replay and receipt cleanup. Persistent DriftCheck evidence and terminal result also use
 commit-before-send/replay/receipt cleanup, but Drift execution admission/restart recovery, artifact-
-producing Runbook output, and one-shot task execution remain outside this path. Controller-side
-G2 Assignment recovery is runtime-enabled for SQLite only. A matching no-artifact persistent
+producing Runbook output remain outside this path. Controller-side
+G2 Assignment recovery is runtime-enabled for SQLite only.
+ACK/Started reports that arrive after an exact-owner `final-result` inbox effect has already
+committed are also dispositioned atomically with a redacted audit and inbox marker, while
+preserving the dispatched Assignment's succeeded/failed/expired state, reason and Job aggregate.
+The scoped committed final marker is required; a terminal row alone and a contradictory
+TaskRejected are insufficient. Receipt persistence/replay remains a separate verified step.
+No public artifact body is reapplied or added to the Agent journal by this ordering repair.
+
+For G2, a matching no-artifact persistent
 Command or Runbook final result arriving after G2 marked the owned Assignment
 `failed/execution_outcome_unknown` receives a durable inbox disposition and signed `stored` receipt.
 The first disposition, a redacted audit of the reported terminal status and the committed inbox
 marker are atomic; Assignment/Job state remains untouched. Exact retries replay the persisted receipt
-without another audit. Other terminal reasons, artifact/remediation final-result effects and unrelated
-task classes still fail closed. A matching no-artifact DriftCheck final result may use the same
+without another audit. Eligible dispatched remediation finals also preserve request, Job, Assignment and artifacts while committing one redacted disposition audit. Other terminal reasons and unrelated task classes still fail closed. A matching no-artifact DriftCheck final result may use the same
 terminal-preserving disposition; its evidence report remains a separate path and is not accepted as a
 late final result. Tests cover close/reopen, abrupt child-process death after
 admission/start/final commit, v1 migration, reservation pressure and injected SQLite transaction
@@ -838,7 +957,7 @@ or `assignment_canceled_lifecycle_report_received`) and inbox commit are atomic,
 failure leaves the report pending. Signed receipt persistence/recovery remains a subsequent step;
 Agent cleanup still requires verification of that exact receipt. Exact retry/reopen repeats neither
 transition nor audit. Undispatched cancellation, unrelated terminal states, conflicting body/owner,
-output gaps and unsupported artifact/remediation/DriftCheck finals are rejected. This changes no table,
+output gaps and ineligible terminal reports are rejected. The later artifact and eligible remediation cases above retain their separate guards. This changes no table,
 schema version, retention policy or live Postgres support.
 
 The v2 signed receipt statement distinguishes a stable Controller namespace from a store epoch and
@@ -903,23 +1022,24 @@ staged lifecycle-report bytes, Assignment owner and Controller-stored drift Job 
 purpose before atomically inserting one correlated `drift_reports` row, redacted Drift audit and
 inbox committed marker. Duplicate processing after reopen does not create another row/audit;
 marker failure rolls all three writes back. Final and evidence can commit in either order.
-Neither commit alone resolves remediation. When both effects are committed, the Controller's
-bounded pre-listener recovery scan now joins the persisted successful final and fresh compliant
-evidence through the existing resolution use case; reopen/replay tests verify origin-only resolution
-and one audit. This scan does not replay still-pending inbox bodies, run periodically, or provide an
+Neither commit alone resolves remediation. Both live report handlers invoke the existing resolution
+use case after their respective commits; a later exact replay is a no-op after resolution. The
+Controller's bounded pre-listener recovery scan also joins the persisted successful final and fresh
+compliant evidence; reopen/replay tests verify origin-only resolution and one audit. This scan does
+not replay still-pending inbox bodies, run periodically, or provide an
 HA claim. The live v2 handler commits supported Command, Runbook, and DriftCheck final results
-atomically with Assignment/Job/audit/inbox effects. Artifact-bearing Runbook bodies are first put
-idempotently into the immutable local ArtifactStore; the returned body metadata is checked in the
-SQLite transaction. A failed DB effect leaves the report pending for an exact retry, but no
-background inbox-effect worker retries it. A crash between file put and DB commit can leave an
-unreferenced artifact file. Prepared remediation final-result effects remain unconnected to that
-handler; a separate live `drift_evidence` handler commits verification evidence, its required audit,
+atomically with Assignment/Job/audit/inbox effects. Ordinary artifact preparation runs only after
+canonical guards inside the SQLite transaction; the immutable put evidence must match expected
+metadata before DB commit. A failed DB effect leaves the exact report pending for Agent replay or
+the bounded startup/periodic final-effect worker. A crash between file put and DB commit can still
+leave an unreferenced file; late disposition and committed duplicates do not invoke a new put. The
+handler now prepares the canonical remediation transition for active final reports; full A-2
+acceptance remains pending. A separate live `drift_evidence` handler commits verification evidence, its required audit,
 eligible proposal effects, and the inbox marker atomically.
 The caller must parse the encoded report and supply the actual
 artifact count, optional-body distinction and status; this library does not decode wire payloads or
 independently inspect the object store. The live `final_result` handler supports validated artifact
-metadata and prepared bodies for persistent Runbook reports, but does not connect remediation
-final-result follow-up effects. The separate `drift_evidence` handler commits
+metadata and prepared bodies for persistent Runbook reports, and prepares active remediation final transitions. The separate `drift_evidence` handler commits
 correlated evidence, required audit, eligible remediation proposal/audit and inbox marker atomically.
 The Postgres feature has matching schema shape but no
 staging/effect adapter; live report handling is SQLite-only and fails closed on Postgres. Raw
@@ -953,8 +1073,11 @@ its receipt does not complete the Job/Assignment or replace the separate TaskRes
 `output` `{stdout_chunks, stderr_chunks, truncated}`. Persistent Command, no-artifact Runbook,
 artifact-bearing Runbook, and DriftCheck finals are supported subject to their job/output contracts.
 Artifact metadata and optional bodies are validated; a present body must match stored id/class/
-checksum/size evidence. The Agent journals/replays no-artifact finals and DriftCheck results, but not
-artifact-bearing Runbook output/final reports. SQLite retries staged pending final effects at startup
+checksum/size evidence. The Agent journals/replays no-artifact finals, DriftCheck results and the
+secret-bearing metadata-only Runbook subset, while public/body-bearing Runbook output/final reports
+remain outside Agent replay. Secret metadata uses stable IDs and an execution/final reservation;
+the Controller revalidates canonical secret classification inside late G2/dispatched-cancel disposition, keeps terminal/artifact state, and commits audit/marker together. Receipt failure after commit is recovered without repeating effects. Provider preparation is scoped to SEC-002; the ordinary body-bearing profile adds no provider access.
+SQLite retries staged pending final effects at startup
 and every 30 seconds in batches bounded to 100 reports/8 MiB; exact staged bytes and owner are
 revalidated. It also retries up to 100 committed final reports whose receipt persistence failed,
 using only their identity/digest and never repeating the effect. Receipt delivery uses the active
@@ -968,8 +1091,11 @@ Controller namespace. Each lifecycle effect additionally matches the stored Agen
 commits the corresponding `dispatched -> accepted`, `accepted -> started`, or pre-execution
 `dispatched -> rejected` Assignment transition, Job aggregate, one redacted audit, and inbox marker
 in one SQLite transaction. TaskRejected also stores its reason code and redacted reason on the
-Assignment. If the started Assignment is a remediation runbook, its `job_created -> running`
-request transition and Policy audit commit in that same transaction. Exact duplicate effects do not
+Assignment. For a remediation runbook, TaskStarted commits `job_created -> running`; TaskRejected
+commits the corresponding failed request transition and Policy audit in the same transaction.
+Authorized cancellation and pre-dispatch expiry/capability rejection also couple their prepared
+remediation transition and audit to their canonical write; remediation expiry also marks its queued
+Assignment expired. Exact duplicate effects do not
 repeat transitions or audit; terminal, non-dispatched rejection, or mismatched-owner reports fail closed. After the effect commits, the
 Controller persists the signed `stored` receipt and enqueues it on the session writer. Identical retry
 replays the same signed bytes; a changed body gets no receipt. The persistent Agent journals TaskAck,
@@ -977,14 +1103,14 @@ TaskStarted, TaskRejected, and DriftEvidence for Command, Runbook, and Drift tas
 deletes each only after the exact signed receipt verifies. It also uses this path end-to-end for Command/no-artifact Runbook stdout/stderr,
 no-artifact Command/Runbook final results, and persistent DriftCheck terminal results. Command/Runbook
 finalization verifies the exact stored sequence prefix and does not have an older final-body fallback;
-DriftCheck terminal results carry an empty output summary. Artifact-producing Runbook stdout/stderr
+DriftCheck terminal results carry an empty output summary. Public/body-bearing artifact Runbook stdout/stderr
 and final reports remain non-durable in the Agent journal, although the final uses the authenticated
-v2 `FinalResult` Controller effect/receipt path. The direct one-shot `agent heartbeat --once` handler
-still uses the separate legacy `TaskResult` path. Drift evidence and its terminal result
+v2 `FinalResult` Controller effect/receipt path. Drift evidence and its terminal result
 are two distinct durable reports on persistent sessions.
 Other lifecycle events, artifact/remediation final follow-up,
-proof that all task-execution bytes were captured, reconciliation of reports already ACK-cleaned before
-backup, lossless rollback, and Postgres runtime support remain future work. Still-pending exact reports
+proof that all task-execution bytes were captured, reconciliation of reports received after the backup
+and since removed from the Agent journal after receipt verification, lossless rollback, and Postgres
+runtime support remain future work. Still-pending exact reports
 can be replayed against the restored owner-bound inbox and receive a current-epoch receipt without
 repeating committed effects; unknown assignments remain fail-closed. The bounded Controller startup/periodic interrupted-execution recovery worker is implemented
 for SQLite only; Postgres startup fails closed until it implements that contract.
@@ -1208,3 +1334,37 @@ git diff --check
 - UI에서 DB schema 또는 runtime config를 직접 수정하는 기능: 계속 금지한다.
 - HA lease/leader election: Phase 10.
 - tamper-evident audit hash chain and signed manifest: Phase 11.
+
+### Task signing profile cutover
+
+The full-context task signing profile changes no Controller schema (v28). The separate Agent cleanup migration is local schema v5.
+New assignments have whole-second issued/expiry timestamps fixed before signing, matching
+existing persisted precision; the wire represents these exact values in milliseconds.
+Legacy pending envelopes are never migrated, re-signed or automatically re-executed. Their
+original task, nonce, signature and timestamps remain stored when a supported Agent rejects
+normal delivery with `invalid_signature`. Completed history, output and committed report bytes
+are preserved. Database/journal backups remain required; binary rollback is a coordinated stopped
+Controller/Agent operation, not a legacy-profile execution fallback.
+
+### Agent private-file cleanup metadata (v5)
+
+The additive v4→v5 migration adds only `sensitive_file_parents`; owner identity, active
+execution state, report IDs, exact bodies and digests are preserved. Reopening is repeatable;
+v6/newer journals are rejected without rewriting data. A stopped v4 backup can be reopened
+and migrated while preserving `execution_outcome_unknown` and duplicate-admission refusal.
+Older binaries do not read v5: rollback requires a stopped, matching binary/data recovery procedure.
+
+The dedicated exclusive journal owner records a non-secret normalized parent before private
+staging and removes it only after confirmed filesystem cleanup. At most 64 pending parents,
+4096 UTF-8 bytes each (256 KiB path bytes), are retained. This is separate logical metadata
+capacity; SQLite page overhead is additional. Existing parents can be registered again at capacity.
+The worker reserves the bounded maximum read response until its ticket is consumed.
+Values, rendered bodies, tokens and whole Runbook documents never enter this table.
+
+New-owner startup scans only recorded parents with Runner owner/inode/flock validation
+(maximum4096 entries/64 stage candidates per parent). Live/unsafe/unconfirmed stages retain
+their metadata. Live reconnect does not reclaim stages. A new private copy validates/reclaims
+its parent before staging, preventing repeated unresolved stages from accumulating. Failed
+registration permits no new staging; cancellation is rechecked after that commit. A failed
+metadata release preserves the observed host result and retains a safe recovery record/event.
+Cleanup does not restore execution authority, rerender values, reauthenticate or rerun Jobs.

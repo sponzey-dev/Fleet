@@ -5,6 +5,7 @@ use crate::admin_identity::{
     AdminAccessError, AdminMutationPrincipal, AdminOperation, AdminWriteRead, AuthorizeAdminWrite,
     OrderedAdminOperation,
 };
+use crate::storage_admission::NewWorkStorageCheck;
 use std::convert::Infallible;
 
 pub(super) struct DriftJobParts {
@@ -50,24 +51,30 @@ pub(super) fn prepare_drift_parts<R, A, S: TaskEnvelopeSigner>(
 
     let mut envelopes = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
-        let payload_hash = drift_check_payload_hash(&task, target, index);
-        let signature = signer
-            .sign(&payload_hash)
-            .map_err(CreateDriftCheckJobError::Sign)?;
-        envelopes.push(TaskEnvelope {
+        let mut envelope = TaskEnvelope {
             job_id: JobId::new(input.job_id.clone()).map_err(CreateDriftCheckJobError::Domain)?,
             task_id: TaskId::new(format!("{}-task-{index}", input.job_id))
                 .map_err(CreateDriftCheckJobError::Domain)?,
             target_agent_id: target.agent_id.clone(),
-            issued_at: input.issued_at,
-            expires_at: TaskExpiry::new(input.expires_at),
+            issued_at: canonical_task_envelope_time(input.issued_at)
+                .map_err(CreateDriftCheckJobError::Domain)?,
+            expires_at: TaskExpiry::new(
+                canonical_task_envelope_time(input.expires_at)
+                    .map_err(CreateDriftCheckJobError::Domain)?,
+            ),
             nonce: TaskNonce::new(format!("{}-{index}", input.nonce_prefix))
                 .map_err(CreateDriftCheckJobError::Domain)?,
-            payload_hash,
-            signature: Some(
-                TaskSignature::new(signature).map_err(CreateDriftCheckJobError::Domain)?,
-            ),
-        });
+            payload_hash: String::new(),
+            signature: None,
+        };
+        envelope.payload_hash = fleet_domain::task_signing_payload(&envelope, (&task).into())
+            .map_err(CreateDriftCheckJobError::Domain)?;
+        let signature = signer
+            .sign(&envelope.payload_hash)
+            .map_err(CreateDriftCheckJobError::Sign)?;
+        envelope.signature =
+            Some(TaskSignature::new(signature).map_err(CreateDriftCheckJobError::Domain)?);
+        envelopes.push(envelope);
     }
 
     Ok(DriftJobParts {
@@ -318,6 +325,8 @@ pub struct AuthorizedJobCreationOutput {
 
 /// Identity and Job/assignment/provenance/approval/audit/settings share one commit.
 /// Signatures are already prepared; no sequential fallback or dispatch is permitted.
+/// Recheck current authority before the required no-I/O storage check, before
+/// effects and again before commit. Any rejection rolls back the entire bundle.
 pub trait AdminStructuredJobRepository {
     type Error;
     fn commit_admin_structured_job(
@@ -326,6 +335,7 @@ pub trait AdminStructuredJobRepository {
         operation: &dyn AdminOperation,
         creation: &PreparedStructuredJob,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), AdminJobCommitError<Self::Error>>;
 }
 
@@ -349,12 +359,13 @@ fn commit_prepared<R: AdminStructuredJobRepository, S>(
     operation: &dyn AdminOperation,
     creation: PreparedStructuredJob,
     metadata: &JobCreationMetadata,
+    storage: &dyn NewWorkStorageCheck,
 ) -> Result<AuthorizedJobCreationOutput, AdminStructuredJobError<R::Error, S>> {
     operation
         .checked_now()
         .map_err(AdminStructuredJobError::Operation)?;
     repository
-        .commit_admin_structured_job(principal, operation, &creation, metadata)
+        .commit_admin_structured_job(principal, operation, &creation, metadata, storage)
         .map_err(AdminStructuredJobError::Commit)?;
     Ok(AuthorizedJobCreationOutput {
         target_count: creation.target_count,
@@ -371,6 +382,7 @@ impl CreateAuthorizedStructuredJob {
         signer: &mut S,
         mut input: CreateDriftCheckJobInput,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<AuthorizedJobCreationOutput, AdminStructuredJobError<R::Error, S::Error>> {
         let operation = OrderedAdminOperation::new(operation);
         operation
@@ -379,7 +391,9 @@ impl CreateAuthorizedStructuredJob {
         input.created_by = principal.actor_id().to_owned();
         let creation =
             PreparedStructuredJob::drift(signer, input).map_err(AdminStructuredJobError::Drift)?;
-        commit_prepared(repository, principal, &operation, creation, metadata)
+        commit_prepared(
+            repository, principal, &operation, creation, metadata, storage,
+        )
     }
     pub fn runbook<R: AdminStructuredJobRepository, S: TaskEnvelopeSigner>(
         repository: &mut R,
@@ -388,6 +402,7 @@ impl CreateAuthorizedStructuredJob {
         signer: &mut S,
         mut input: CreateRunbookJobInput,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<AuthorizedJobCreationOutput, AdminStructuredJobError<R::Error, S::Error>> {
         let operation = OrderedAdminOperation::new(operation);
         operation
@@ -396,6 +411,8 @@ impl CreateAuthorizedStructuredJob {
         input.confirmed_by = principal.actor_id().to_owned();
         let creation = PreparedStructuredJob::runbook(signer, input)
             .map_err(AdminStructuredJobError::Runbook)?;
-        commit_prepared(repository, principal, &operation, creation, metadata)
+        commit_prepared(
+            repository, principal, &operation, creation, metadata, storage,
+        )
     }
 }

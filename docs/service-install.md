@@ -162,6 +162,31 @@ trust materials.
   arguments. They must not inject, change, or discover trust settings by editing
   process environment variables after startup.
 
+### Linux acceptance checks
+
+1. Use a dedicated Linux test host or isolated environment. Check the candidate
+   binary checksum and inspect the rendered units before installation. Record
+   the installed binary and data paths for each service.
+2. Pass `--host`, `--port`, `--external-url`, `--tls-cert` and `--tls-key`
+   directly to `fleet controller install-service` for built-in HTTPS. Use
+   absolute TLS paths. Spaces are quoted in the unit. The installer rejects
+   control characters, dollar signs and percent signs in unit arguments.
+   With an existing drop-in, inspect `systemctl cat fleet-controller.service`
+   and `systemctl show -p ExecStart fleet-controller.service` for overrides
+   before restarting. For TLS terminated at a reverse proxy, supply its HTTPS
+   external URL and omit the listener certificate and key. Match the external URL
+   hostname to the certificate, and configure both independent Agents and the
+   Admin browser to trust the issuing CA.
+3. Check that both Agents are online and target a single Agent with an approved
+   test job. Record the requester, approver, output and audit entry. For a
+   remediation test, also record the original finding and its verification job.
+4. Reboot the test host after saving the results. Compare the boot ID, service
+   state, running binary paths, Agent identities, and saved results before and
+   after reboot. Verify the corresponding pages in the live Admin.
+5. Rehearse data upgrade and rollback in separate copies with a quiescent
+   backup and the matching Controller and Agent binaries. Remove only the
+   services, temporary files and credentials recorded as owned by the test.
+
 Agent client certificates are not a product mTLS requirement yet. When that
 feature is added, it must be configured as explicit startup trust settings and
 must not bypass agent key proof or controller-signed task verification.

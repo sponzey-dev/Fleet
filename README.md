@@ -50,7 +50,8 @@ not measured service guarantees.
    decision before dispatch; the Controller signs tasks and the Agent checks them.
 5. Inspect per-Agent progress, output, terminal results, and audit events. Cancel a
    job when needed; execution has a time limit.
-6. For ongoing configuration checks, assign a policy and schedule drift checks.
+6. For ongoing configuration checks, select an Agent in **Agents**. In **Policies & Drift**,
+   verify both the Agent ID and policy ID before assigning a policy or scheduling checks.
    Review a remediation proposal, approve its runbook, and inspect the verification
    result before considering the difference resolved.
 
@@ -61,7 +62,7 @@ Agent, so a job sent to several Agents can have different outcomes on each machi
 | --- | --- |
 | Agent inventory | Enrollment, labels, connection state, machine facts, capability declarations, and metrics snapshots |
 | Command jobs | Target preview, multi-Agent assignments, output collection, approval checks, cancellation, and timeouts |
-| Runbooks | YAML steps for package, service, file-copy, and template operations; remote execution uses the signed job path. `fleet apply` currently validates a document without executing it |
+| Runbooks | YAML steps for package, service, file-copy, and template operations; remote execution uses the signed job path. `fleet apply` currently validates a document without executing it, including secret-reference syntax without reading a provider |
 | Policies and remediation | Scheduled checks, drift history, approved fixes, and resolution based on fresh verification evidence |
 | Public Git catalogs | Public HTTPS source registration, bounded sync and validation, explicit revision activation, and recorded document provenance; activation itself does not execute work |
 | Operator interfaces | Controller-served Web Admin, CLI, protected REST APIs, OpenAPI, and Swagger UI |
@@ -72,13 +73,19 @@ the command's stdout/stderr. These are separate records with different purposes.
 Fleet provides the visibility needed to operate its jobs and policies. It does
 not aim to replace a full metrics, logging, or alerting platform.
 
-## Development status and current scope
+## Release v0.1.14
 
-Definition reviewed against the repository on **2026-10-23**. This checkout is based
-on tag `v0.0.20` (`6683792`), and its manifests still report `0.0.20`. The working
-tree also contains uncommitted reporting and recovery changes beyond that tag.
-This README describes the current checkout; it does not establish the latest
-published version or that these changes are available in an npm package.
+[Download Fleet and signed checksums](https://github.com/sponzey-dev/Fleet/releases/tag/v0.1.14) · [npm package](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.14) · [Detailed release notes](docs/release-notes-mvp.md)
+
+Changes since v0.0.20
+
+- **Upgrade the Controller and Agents together.** Back up the Controller and finish pending work first. Protocol v2 rejects v1 peers and previously signed tasks that lack the required execution context. Review old pending tasks before creating replacements.
+- Use personal administrator accounts, roles and revocable CLI tokens. Audit records identify the operator who requested and approved each job.
+- Review the exact Agent or label selection separately in Run and Runbooks. Changing the target clears confirmation. Follow stored output back to the approval and audit records.
+- Check storage capacity before starting new work. After an interruption, Fleet can deliver stored results again and flags uncertain execution for manual inspection. Remediation uses a fresh check to verify the original finding.
+- Configure HTTPS in Linux Controller service installations and use OpenBao KV v2 references for supported secret templates. See the [upgrade and recovery limits](docs/release-notes-mvp.md).
+
+## Development status and current scope
 
 The core operations loop is implemented. Operational hardening and some end-to-end
 user flows are still in progress:
@@ -86,18 +93,18 @@ user flows are still in progress:
 | Area | Current boundary |
 | --- | --- |
 | Deployment | The primary path is one Controller with SQLite and Linux Agents. macOS binaries and command execution exist, but service management and host data collection are not equivalent to Linux |
-| Result delivery | Persistent Command and no-artifact Runbook paths have local report journaling, replay, signed storage receipts, and output-coverage checks. DriftCheck evidence and terminal reports also use receipts. Artifact-producing Runbook reports, direct one-shot results, and Drift execution recovery have different limits; see [the protocol](docs/protocol.md) |
+| Result delivery | Persistent Command and ordinary Runbook paths, including plain template artifacts, have local report journaling, exact replay, signed storage receipts, and output-coverage checks. Secret-bearing Runbooks keep body-free reporting. DriftCheck evidence and terminal reports also use receipts. Drift execution recovery has separate limits; see [the protocol](docs/protocol.md) |
 | Failure recovery | Uncertain execution is reported as `failed` with a reason such as `execution_outcome_unknown`, without automatic re-execution. This is not a guarantee that external effects happen exactly once or that every byte of output was captured |
 | PostgreSQL | A feature-gated adapter and repository tests exist. Current Controller startup rejects Postgres because Assignment/report recovery is not supported there; SQLite is the usable runtime path for this checkout |
 | Web Admin | Shared Run/Runbooks Job observation supports pause/resume, stale-response guards, and terminal results including partial success. Stored-output paging and history navigation are implemented. The SQLite observation flow has scoped Linux/browser and output-cost verification. Active catalog Runbooks can be reviewed and submitted for approval, with fixed targets and immutable Job provenance. This checkout has scoped two-Agent Linux and native-browser verification of the public Git-to-result journey |
-| Operator identity and secrets | Bootstrap authentication, role checks and local `fleet controller admin init-owner` / `recover-owner` commands exist. Personal HTTP login/session/logout, setup and cookie/PAT authentication foundations are connected; owner account reads, creation, changes and password reset are connected. Own password replacement and PAT issuance/metadata/revocation are connected; Command, DriftCheck, direct and catalog Runbook creation plus approval/rejection, explicit cancellation, manual approval expiry and remediation approval/job creation now recheck authority within atomic business transactions. Personal Admin login/account screens are connected. Personal CLI token input/profile integration is connected. Scoped two-user HTTPS browser/API/CLI, Linux Agent execution during revocation, recovery/restore and bounded authentication-load acceptance pass in this checkout. These are unreleased changes, not production capacity or release claims. OIDC/project RBAC and an external secret provider are separate. See the [local account contract](.docs/domains/identity/features/IAM-001-auth-contract.md). |
+| Operator identity and secrets | Bootstrap authentication, role checks and local `fleet controller admin init-owner` / `recover-owner` commands exist. Personal HTTP login/session/logout, setup and cookie/PAT authentication foundations are connected; owner account reads, creation, changes and password reset are connected. Own password replacement and PAT issuance/metadata/revocation are connected; Command, DriftCheck, direct and catalog Runbook creation plus approval/rejection, explicit cancellation, manual approval expiry and remediation approval/job creation now recheck authority within atomic business transactions. Personal Admin login/account screens are connected. Personal CLI token input/profile integration is connected. Scoped two-user HTTPS browser/API/CLI, Linux Agent execution during revocation, recovery/restore and bounded authentication-load acceptance pass in this checkout. These checks cover only the tested configurations. OIDC/project RBAC remain separate. Scoped OpenBao KV v2 support is connected through the persistent Agent. See the [local account contract](.docs/domains/identity/features/IAM-001-auth-contract.md). |
 | Verification | Development records include local release checks, live PostgreSQL Store contracts, scoped persistent Command restart/reboot rehearsals, long-running UI/catalog acceptance and personal-account HTTPS/Linux acceptance. These cover their stated paths and do not establish complete recovery for every execution path, production capacity or release readiness for future features |
 
 Controller and Agents use protocol v2 and must be upgraded together. There is no
 v1 interoperability or mixed-version fallback. Existing local-data migration and
 backup/restore safeguards still apply.
 
-Future expansion includes full mTLS client-certificate enforcement, external
+Future expansion includes full mTLS client-certificate enforcement, additional
 secret and S3 adapters, stronger team identity, HA coordination, Windows services,
 notifications, and signed automatic updates. These are not current product
 support claims. Ansible import is a future subset bridge, not full compatibility.
@@ -105,11 +112,53 @@ Fleet is not positioned as a CI/CD system or an endpoint-security product.
 Team/Enterprise editions described in the original proposal are future product
 ideas; their commercial scope and pricing are not established by this repository.
 
-Start with the [documentation map](.docs/README.md) for the
-[product scope](.docs/product/overview.md), [capabilities](.docs/product/capabilities.md),
-and [overall plan](.docs/plans/plan.md). The agreed order is recovery validation,
-long-running job observation, catalog-to-execution, individual identity and a real
-secret provider, then measured performance work. Refactoring follows each boundary.
+The [project plan](.docs/plans/plan.md#user-acceptance) gives operators three short checks.
+Find one connected Agent, approve a command and read its output, then reopen the same Job
+and identify the requester and approver in Audit. The plan links the earlier Linux, catalog,
+account, OpenBao and load-test evidence. See the [documentation map](.docs/README.md)
+for feature contracts and the [load report](docs/load-performance.md) for the 16-Agent experiment.
+
+Storage observation and new-work protection are implemented in this version.
+Fleet measures available filesystem space, managed file usage and growth at its Controller
+and Agent storage locations. The protected API, `fleet storage status`, Overview and Agent
+details show the same server-reported state, exact byte counts and observation time. Physical
+space, partial usage and logical report-journal limits are separate observations.
+
+Low, unavailable or stale capacity evidence blocks new Job submissions, first dispatch and the
+Agent's first host effect. This includes direct and catalog Runbooks, commands, Drift and the
+supported Job-producing remediation paths. Existing running work, report retransmission,
+cancellation and exact receipt cleanup keep their existing paths. Waiting work resumes only
+within its original approval, target and expiry; rejected or finished work does not restart.
+Other recovery limits are described in the [protocol contract](docs/protocol.md).
+
+Both `fleet controller start` and `fleet agent start` accept `--storage-block-bytes`
+(default `268435456`, 256 MiB) and `--storage-warn-bytes` (default `1073741824`, 1 GiB).
+These immutable bootstrap settings require `0 < block < warn`. Thresholds and collection budgets
+were fixed from isolated measurements. A check does not reserve space or guarantee later writes.
+No automatic deletion, TTL or nonce compaction is added.
+
+Scoped Linux/HTTPS/two-Agent, actual Admin and default local release checks have passed. See [the scope and limits](.docs/domains/execution/features/RES-004-storage-pressure.md).
+
+[Remediation result and verification](.docs/domains/execution/features/RES-003-remediation-verification.md)
+passed scoped Linux and Chrome acceptance. An approved fix produces one verification Job. A fresh
+compliant result resolves the original drift, and Admin shows the related Job and drift IDs.
+On the Ubuntu x86_64 test server, both Agents reconnected after reboot and the Controller retained job output and remediation history. The same rehearsal covered SQLite upgrade and rollback. [Linux acceptance scope](.docs/plans/plan.md#p-07)
+
+After saving your personal token with `fleet login`, read the same protected API from the terminal:
+
+```sh
+fleet storage status
+fleet storage status --agent-id agent-1
+fleet storage status --agent-id agent-1 --json
+```
+
+The command shows the reported state, reason, exact byte counts, growth and observation times (UTC
+milliseconds). `unknown` stays unknown. JSON keeps integer values as decimal strings. It reads your
+existing `.fleet/cli-profile.json`; use `--profile-path` to select another saved profile. A missing
+endpoint, bad response or authentication failure is an error. No partial success is printed if the
+selected Agent read fails. The Controller and Agent values are independent observations. Change H/W
+only in the next Controller/Agent start command; the status command is a read-only view.
+
 The [feature matrix](docs/feature-matrix.md) and protocol, storage, and security
 contracts describe implementation details and limits. The
 [original proposal](.docs/archive/project-proposal.md) is historical, not the active plan.
@@ -130,6 +179,10 @@ provides the Controller, Agent, and operator CLI roles:
 One Controller can manage multiple Agents. The current design assumes a single
 active Controller rather than coordinated HA or multi-tenant operation. Real and
 long-running deployments use HTTPS/WSS, with built-in TLS or an HTTPS reverse proxy.
+
+Keep Controller data on a local disk. SQLite uses WAL with FULL commits. On Unix,
+stop the Controller with Ctrl+C or SIGTERM and wait for exit before making a backup.
+After a forced kill or crash, restart it to recover before stopping normally for backup.
 
 Distribution consists of the npm wrapper and platform binary packages for
 Linux/macOS arm64/x64, plus standalone release archives. Linux service commands
@@ -215,7 +268,8 @@ fleet demo
 ```
 
 The demo creates temporary Controller and Agent data, runs a small job, and
-prints a Web Admin URL. It removes the temporary data when it finishes.
+prints a Web Admin URL. It uses the same guarded persistent Agent path and report journal
+as normal execution. It stops the local sessions and removes the temporary data when it finishes.
 
 ## Understand the three important values
 
@@ -335,11 +389,15 @@ fleet agent start --data-dir ./fleet-agent
 Leave this terminal open too. Refresh Web Admin. `my-first-agent` should appear
 in the Agent list.
 
-To perform only one connection check and exit, use:
+To run the Agent for a single Controller session, use:
 
 ```bash
 fleet agent start --data-dir ./fleet-agent --once
 ```
+
+The Agent stays connected after the first heartbeat and can execute pending
+signed tasks. With `--once`, it exits without reconnecting when the session
+ends or the first connection attempt fails.
 
 The normal Agent keeps reconnecting when the network or Controller is briefly
 unavailable.
@@ -502,14 +560,42 @@ After an Agent connects, Web Admin can:
 - show Agent online/offline state and inventory
 - display facts, metrics, drift history, and product-safe Agent logs
 - create command and runbook jobs
-- preview selector targets before creating a multi-Agent job
+- choose one Agent directly in Run, or preview targets matched by labels
 - show per-Agent assignment state and job output
 - create and decide approval requests
 - save and assign policies and schedule drift checks
 - browse public catalog sources, their validated revisions, and runbook/policy metadata
 - show remediation progress and audit events
 
-In **Run** or **Runbooks**, select a job from history to open **Selected job**.
+In **Agents**, use **Search by Agent name or ID** to narrow the loaded list, then
+open the matching row to check its full ID.
+Owners and admins can choose **Revoke Agent key** in the Agent's details.
+Verify the full Agent ID in the confirmation dialog. Revoking the key disconnects
+any active session.
+In **Run**, an Agent with a revoked key is marked and unavailable under **One
+Agent**. If the selected key is revoked, choose a new target and confirm execution
+again. The draft program and arguments are kept.
+Choose **Prepare command** in an Agent's details to open **Run** with that Agent
+selected. The form keeps the program and arguments and clears the execution
+confirmation. In **Run**, check the name and ID under **One Agent** before submitting.
+If you change the selected Agent after confirming execution, the form keeps the
+draft and asks you to confirm execution for the new Agent.
+For a direct YAML submission in **Runbooks**, choose **One Agent** in that form.
+It starts with no selection and is independent of the **Agents** list. In both
+forms, choose **Label selector** for labels and use **Preview targets**. Editing
+the selector clears the preview and execution confirmation. Check the saved
+targets again before approval because labels can change after preview.
+In **Argument format**, use **Space-separated** for simple flags or **One field per argument**
+to preserve spaces and quotation marks. In the second mode, **Add argument** creates
+one argument. Leaving that field blank sends an empty string.
+Under **Approvals**, review the target Agent ID, program, and numbered arguments
+on the single-Agent command's row before choosing **Approve**.
+
+In **Run** or **Runbooks**, enter part of a Job ID in **Filter by Job ID** to
+narrow the loaded history. Clear the field to see the full list. Select a row
+to open **Selected job**.
+For a command Job, the stored program and numbered arguments appear above the
+Assignment table, alongside the original result and output.
 The panel shows each Agent's Assignment and the last successful update separately
 from observation status. **Pause observation** only stops reads; it does not
 cancel the job. **Resume observation** reads the Controller again. Returning to
@@ -517,6 +603,13 @@ either workspace also refreshes the selected job. **Clear token** removes the
 token from this page's memory and stops its Job and artifact reads.
 The same history is available in both workspaces. On narrower screens, tab to
 the Assignment table and use the arrow keys to read columns to the right.
+
+For a completed job in **Run**, choose **View job audit** beside its status.
+The Audit panel shows events for that Job ID, including the requester and
+approver when recorded. Use **Load more** to read older pages, or select
+**Audit** in the navigation to return to the full log.
+In Audit, choose **View job result** on a Job creation or approval event
+to open that Job's result in **Run**.
 
 An access or connection error stops or temporarily retries observation; it does
 not mean the job failed. Artifact inspection pauses observation until you resume.
@@ -727,8 +820,20 @@ sudo fleet agent status-service
 sudo fleet agent logs-service
 ```
 
-Controller service commands have the same shape. Verify the dry-run output and
-your HTTPS/reverse-proxy settings before relying on a service in production.
+For built-in HTTPS, initialize the Controller data directory first. Use your
+own DNS name and the absolute paths to its PEM certificate chain and key. The
+service user needs read access to both files. Preview the unit:
+
+```bash
+fleet controller install-service --data-dir /var/lib/fleet \
+  --host 0.0.0.0 --port 7700 --external-url https://fleet.example.com:7700 \
+  --tls-cert /etc/fleet/tls/fullchain.pem --tls-key /etc/fleet/tls/privkey.pem --dry-run
+```
+
+Run the same command with `sudo` and remove `--dry-run` to install it. Run
+`sudo fleet controller start-service`, then open `https://fleet.example.com:7700/admin/`
+using your own hostname. Agents using a private CA need its public CA certificate
+at enrollment. See the [service notes](docs/service-install.md) for existing installations.
 
 ## Back up the Controller
 
@@ -755,6 +860,10 @@ fleet controller restore \
   --dry-run
 ```
 
+The preview warns about job output the Controller stored after the backup was taken.
+If the Agent verified a signed storage receipt and removed its copy, restoring this
+backup cannot recover that output.
+
 Restore into an empty data directory:
 
 ```bash
@@ -772,7 +881,7 @@ can mean cleanup is pending or durability needs checking; keep the Controller st
 A real restore keeps the Controller's delivery namespace but changes its store epoch. The Agent
 keeps persistent-session TaskAck, TaskStarted, and TaskRejected reports, unconfirmed Command/no-artifact Runbook stdout/stderr chunks, and no-artifact
 Command/Runbook final results in an owner-only local journal at
-`<agent-data-dir>/journal/reports.sqlite3`. It commits each report before sending, replays pending
+`<data-dir>/agent/journal/reports.sqlite3`. It commits each report before sending, replays pending
 reports after reconnect, and removes one only after verifying the Controller's signed `stored`
 receipt for that exact report in the authenticated session. For TaskAck, TaskStarted, and
 pre-execution TaskRejected, the Controller checks Assignment ownership and atomically commits the
@@ -782,13 +891,22 @@ Command, Runbook, or Drift execution.
 If a matching lifecycle report arrives after SQLite G2 marks its Assignment `failed/execution_outcome_unknown`,
 the Controller stores one audit/inbox disposition and returns a signed receipt without changing the terminal
 state. This clears that journal row so ordered replay can continue; it does not prove that the task succeeded.
-Persistent DriftCheck evidence and its terminal result use separate reports and receipts on this path. An evidence receipt confirms stored evidence, not Job/Assignment success; the separate terminal-result receipt records the task outcome. A matching no-artifact DriftCheck final report received after G2 preserves the existing terminal state. Artifact-bearing Runbook finals use the authenticated v2 Controller effect and signed receipt, but the Agent does not journal those report/body bytes. SQLite retries already-staged pending final reports in bounded batches at startup and every 30 seconds (up to 100 reports/8 MiB per effect scan); it also scans up to 100 committed finals missing receipt bytes using only the stored key/digest, without repeating the final effect. It rechecks the body and owner, persists receipts only after effect commit, then queues them through an active session's single writer. Output gaps, corruption, unsupported follow-up, and terminal assignments remain pending and fail closed. If the connection fails before Controller inbox staging, the Agent cannot replay this artifact report. Postgres report recovery and direct one-shot results remain separate/unsupported paths. This does not recover reports already confirmed after the backup snapshot or
-claim to capture every byte produced by task execution. Persistent Command and no-artifact Runbook final reports include
-the number of locally journaled stdout/stderr chunks and whether capture was truncated. The Controller
-waits until every reported chunk is stored in sequence before finalizing the result or sending its
-receipt, and it will not accept truncated output as success. This verifies delivery of the Agent's
-journaled chunks, not that task execution produced no uncaptured bytes. The summary is required by the
-active v2 format; older final reports without it have no compatibility fallback.
+Persistent DriftCheck evidence and its terminal result use separate reports and receipts. Evidence
+storage is not task success. Ordinary plain-template Runbooks also journal output and artifact finals
+before sending. Reconnect or process restart replays the same IDs, bytes and checksums without
+reading the host file again or rerunning the task. If the Agent stops after applying a file but before
+saving the final result, recovery reports an unknown outcome and does not repeat the change.
+
+SQLite recovers supported pending finals at startup and every30seconds in bounded batches, and
+repairs missing receipts without repeating committed effects. A valid late ordinary Runbook report
+after outcome-unknown recovery or a dispatched cancellation does not turn the task into a success
+or publish a late artifact. Secret-bearing Runbooks keep their body-free reporting. Drift execution recovery, Postgres report recovery and automatic orphan cleanup remain separate.
+
+Supported persistent finals include exact counts of journaled stdout/stderr chunks and a truncation
+flag. The Controller waits for each reported prefix and rejects truncated success. This confirms
+stored chunks, not capture of every execution byte or exactly-once host effects. Signed receipts
+confirm storage/disposition. An older backup cannot recover output the Controller stored
+after the snapshot and the Agent removed after verifying a receipt.
 On SQLite, the Controller also checks unfinished dispatched tasks before opening its listener and
 every 30 seconds afterward. If the task timeout plus five minutes has elapsed, it marks the task
 `failed` with `execution_outcome_unknown`; that means the Controller cannot verify whether the task
@@ -846,7 +964,19 @@ The target Agent may be offline or waiting behind another assignment. Start the
 Agent and inspect the Job and Audit views. Queued work is not silently treated
 as completed.
 
+## OpenBao templates in the development checkout
+
+The development checkout can load an Agent-only OpenBao configuration once at startup:
+
+```bash
+fleet agent start --data-dir ~/fleet --openbao-config /etc/fleet/openbao.json
+```
+
+Keep configuration and AppRole credentials private (`0600`), use an explicit trusted CA, and restart the Agent after changing them. Secret-bearing Runbooks show safe step summaries and metadata instead of general command output. Scoped two-Agent Linux, provider-failure, rotation and recovery acceptance passes in this version. See [the configuration walkthrough](docs/runbooks.md#configure-an-agent-for-openbao).
+
 ## Security reminders
+
+Controller and Agents must be updated together. New tasks sign their full context and execution inputs. Older pending tasks are retained but rejected; request and approve a new Job if execution is still needed. See the [signing contract](docs/protocol.md#full-context-signing-profile).
 
 - Never commit admin tokens, enrollment tokens, private keys, or backup files.
 - Use HTTPS for real environments.
@@ -879,14 +1009,28 @@ npm ci --workspace web-admin --force --ignore-scripts
 For contributors, the main checks are:
 
 ```bash
+npm run typecheck --workspace web-admin
 cargo fmt --all --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 npm test --workspace @sponzey/fleet
 npm test --workspace web-admin
-npm run typecheck --workspace web-admin
 npm run build --workspace web-admin
 ```
+
+The typecheck command runs the locked TypeScript compiler for both browser and Node,
+checks strict settings and source coverage, then verifies the API surface separately.
+You can run either part from the repository root:
+
+```bash
+npm run typecheck:compiler --workspace web-admin
+npm run typecheck:api --workspace web-admin
+```
+
+Both must pass. A missing or mismatched compiler, unchecked source, weaker configuration,
+or type error fails the check. The read-only Admin quality workflow uses the same checks
+for pull requests and as a required release dependency. Hosted results and final UI acceptance
+are reported separately in [release checks](docs/release-gate.md).
 
 See the [release gate](docs/release-gate.md) for the complete release procedure.
 

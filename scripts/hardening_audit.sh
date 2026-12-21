@@ -20,7 +20,10 @@ fi
 # Scope exceptions to their exact source locations and variable names, not a global TEST prefix.
 if rg -n 'std::env::var|std::env::vars|std::env::var_os|std::env::vars_os' crates \
   | grep -vE 'FLEET_TEST_(POSTGRES_URL|PUBLIC_CATALOG_(URL|REFERENCE)|JOURNAL_CRASH_(DIR|PHASE))' \
-  | grep -vE '^crates/fleet-cli/src/controller_snapshot_tests\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_TEST_RESTORE_(ROOT|AFTER)"\)|^crates/fleet-core/src/controller_data\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_CORE_LEASE_PROBE_(DIR|EXPECT)"\)' >/tmp/fleet-hardening-env-read.txt; then
+  | grep -vE '^crates/fleet-cli/src/controller_snapshot_tests\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_TEST_RESTORE_(ROOT|AFTER)"\)|^crates/fleet-core/src/controller_data\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_CORE_LEASE_PROBE_(DIR|EXPECT)"\)' \
+  | grep -vE '^crates/fleet-store/src/sqlite_commit_tests\.rs:[0-9]+:.*std::env::var_os\("FLEET_TEST_SQLITE_CRASH_PATH"\)' \
+  | grep -vE '^crates/fleet-cli/src/tests/artifact_execution_tests\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_TEST_ARTIFACT_CRASH_(ROOT|PHASE)"\)' \
+  | grep -vE '^crates/fleet-cli/src/tests/secret_execution_tests\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_TEST_PROVIDER_CRASH_(ROOT|PHASE)"\)|^crates/fleet-runner/src/sensitive_file\.rs:[0-9]+:.*std::env::var(_os)?\("FLEET_TEST_SENSITIVE_CRASH_(PARENT|PHASE)"\)' >/tmp/fleet-hardening-env-read.txt; then
   cat /tmp/fleet-hardening-env-read.txt >&2
   fail "production code must not read environment outside bootstrap settings"
 fi

@@ -3,6 +3,7 @@
 
 use crate::*;
 use fleet_application::admin_identity::{AdminMutationPrincipal, AdminOperation};
+use fleet_application::storage_admission::NewWorkStorageCheck;
 use fleet_application::{
     AdminJobCommitError, AdminStructuredJobRepository, JobCreationMetadata, PreparedStructuredJob,
     PreparedStructuredTask,
@@ -26,6 +27,7 @@ impl SqliteStore {
         operation: &dyn AdminOperation,
         creation: &PreparedStructuredJob,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
         let timeout = i64::try_from(creation.job().timeout().as_millis()).map_err(|_| {
             persistence(StoreError::Domain(
@@ -42,6 +44,9 @@ impl SqliteStore {
         creation
             .authorize(self, principal, operation)
             .map_err(AdminJobCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminJobCommitError::Storage)?;
         if self
             .connection
             .query_row(
@@ -74,6 +79,9 @@ impl SqliteStore {
         creation
             .authorize(self, principal, operation)
             .map_err(AdminJobCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminJobCommitError::Storage)?;
         transaction.commit().map_err(persistence)
     }
 }
@@ -85,8 +93,9 @@ impl AdminStructuredJobRepository for SqliteStore {
         operation: &dyn AdminOperation,
         creation: &PreparedStructuredJob,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
-        self.commit_admin_structured_job_record(principal, operation, creation, metadata)
+        self.commit_admin_structured_job_record(principal, operation, creation, metadata, storage)
     }
 }
 
@@ -98,6 +107,7 @@ impl PostgresStore {
         operation: &dyn AdminOperation,
         creation: &PreparedStructuredJob,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
         let timeout = i64::try_from(creation.job().timeout().as_millis()).map_err(|_| {
             persistence(StoreError::Domain(
@@ -115,6 +125,9 @@ impl PostgresStore {
         creation
             .authorize(&adapter, principal, operation)
             .map_err(AdminJobCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminJobCommitError::Storage)?;
         {
             let mut transaction = adapter.transaction.borrow_mut();
             if transaction
@@ -153,6 +166,9 @@ impl PostgresStore {
         creation
             .authorize(&adapter, principal, operation)
             .map_err(AdminJobCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminJobCommitError::Storage)?;
         adapter
             .transaction
             .into_inner()
@@ -169,7 +185,8 @@ impl AdminStructuredJobRepository for PostgresStore {
         operation: &dyn AdminOperation,
         creation: &PreparedStructuredJob,
         metadata: &JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
-        self.commit_admin_structured_job_record(principal, operation, creation, metadata)
+        self.commit_admin_structured_job_record(principal, operation, creation, metadata, storage)
     }
 }

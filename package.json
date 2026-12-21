@@ -1,6 +1,6 @@
 {
   "name": "fleet-workspace",
-  "version": "0.0.20",
+  "version": "0.1.14",
   "private": true,
   "workspaces": [
     "web-admin",

@@ -77,6 +77,12 @@ Agent는 응답의 Agent ID와 correlation ID가 현재 handshake와 일치하�
 local journal owner에 바인딩한다. 현재 handshake의 epoch는 receipt 검증에 사용하며, receipt만으로
 정확한 pending report 일치와 서명 검증을 건너뛸 수는 없다.
 
+현재 `fleet agent start`와 `fleet demo`는 같은 guarded persistent runtime을 사용한다.
+`fleet agent start --once`는 첫 heartbeat 후에도 세션을 유지하고 대기 중인 서명된 작업을 실행할 수 있다.
+첫 세션이 끝나거나 첫 연결 시도가 실패하면 재접속 없이 종료한다. 실행과 보고는 같은 guarded runtime의
+작업 유형별 지원 범위를 따른다. 현재 CLI는 구 명령 `fleet agent heartbeat --once`를 거절한다.
+Controller에 남은 legacy control message 처리는 별도 Agent 실행 경로를 제공하지 않는다.
+
 ## WebSocket Gateway
 
 MVP controller는 agent outbound 연결을 다음 endpoint에서 받는다.
@@ -100,12 +106,12 @@ ws://127.0.0.1:7700/api/agents/ws
    A mismatched payload Agent ID cannot refresh another Agent.
    Facts, metrics, and operational log chunks use separate agent-side intervals.
 9. New command, drift-check, or runbook jobs are stored first, then dispatched immediately to active sessions.
-10. Agent verifies the signed envelope. For persistent Command and no-artifact Runbook, nonce/target/expiry
+10. Agent verifies the signed envelope. For persistent Command and ordinary Runbook, including plain template artifacts, nonce/target/expiry
     checks precede durable execution admission; `StartIntent` and output sequence progress commit before
     TaskAck/TaskStarted and host effects. After process restart or prior task-owner exit, an interrupted
     execution becomes a typed failed final report with its committed stream counts, never a rerun.
-    Reconnect during a live task skips recovery; idle reconnect retries it. Artifact-producing Runbook,
-    DriftCheck execution recovery, and direct one-shot execution remain on separate paths.
+    Reconnect during a live task skips recovery; idle reconnect retries it. Secret-bearing Runbooks
+    keep their separate body-free profile. DriftCheck execution recovery remains outside this reporting path.
 11. For persistent sessions, the CLI Agent commits `task_ack` and then `task_started` Lifecycle
     reports (stable report ids `task-ack` and `task-started`) to its local journal before sending
     either. TaskStarted is committed before Command child execution or Runbook/Drift execution.
@@ -120,11 +126,9 @@ ws://127.0.0.1:7700/api/agents/ws
     signed receipt in the current authenticated session. Persistent DriftCheck evidence uses a strict
     `drift_evidence` report; its terminal TaskResult is a separate strict `final_result` report on the
     same journal/receipt path. The evidence receipt confirms stored evidence only; the final-result
-    effect is what transitions the Assignment/Job. Persistent Command and no-artifact Runbook
-    stdout/stderr and no-artifact Command/Runbook final results use the same Agent journal/receipt path.
-    Artifact-bearing Runbook finals use the authenticated Controller v2 effect/receipt path but are
-    not Agent-journaled. Direct one-shot `agent heartbeat --once`, artifact-producing Runbook output
-    replay, and Drift execution recovery remain outside their corresponding durable paths.
+    effect is what transitions the Assignment/Job. Persistent Command and ordinary Runbook output/finals,
+    including plain template artifacts, use the same journal/receipt path. Secret-bearing Runbooks
+    retain only permitted summaries/body-free metadata.
 
 ### Current WebSocket lifecycle
 
@@ -142,7 +146,7 @@ ws://127.0.0.1:7700/api/agents/ws
 
 Agent enrollment generates an Ed25519 key pair locally. The private key is stored in `agent_private.key`; the controller stores the public key and fingerprint. On Unix, `agent.conf` and `agent_private.key` must not be readable, writable, or executable by group/other.
 
-`fleet agent start` runs as a persistent session loop by default. `--heartbeat-interval-seconds` controls liveness ticks only, not the connection cycle, facts upload, metrics upload, log upload, or task dispatch. Facts default to a lower-frequency static inventory interval controlled by `--facts-interval-seconds` (300 seconds). Metrics default to a chart-friendly interval controlled by `--metrics-interval-seconds` (30 seconds). Controller connection failures are retried indefinitely unless `--once` or `--max-reconnect-attempts` is set. For smoke tests and one-shot checks, pass `--once`.
+`fleet agent start` runs as a persistent session loop by default. `--heartbeat-interval-seconds` controls liveness ticks only, not the connection cycle, facts upload, metrics upload, log upload, or task dispatch. Facts default to a lower-frequency static inventory interval controlled by `--facts-interval-seconds` (300 seconds). Metrics default to a chart-friendly interval controlled by `--metrics-interval-seconds` (30 seconds). Controller connection failures are retried indefinitely unless `--once` or `--max-reconnect-attempts` is set. Use `--once` to limit the Agent to a single session that can execute signed tasks.
 
 Controller session implementation note:
 
@@ -450,7 +454,11 @@ Capability snapshot:
     "capabilities": [
       "persistent_session",
       "command_execution",
-      "package_install"
+      "drift_check",
+      "runbook_execution",
+      "file_copy",
+      "package_install",
+      "service_control"
     ],
     "reported_at_ms": 1710000000000
   }
@@ -466,6 +474,7 @@ Capability contract rules:
 - Supported package manager values are currently `apt`, `dnf`, `yum`, `apk`, and `brew`.
 - Supported service manager values are currently `systemd`, `launchd`, and `openrc`.
 - Capability values are not overridden by YAML config, runtime env patching, or UI settings.
+- The compiled file primitive reports the existing `file_copy` name, including for unprivileged Agents. Catalog file/template preflight requires it. This does not change OS path permissions or grant package/service privileges; unsupported snapshots remain rejected.
 - Dispatch treats a stored snapshot older than the current 24-hour application default as stale and rejects before WebSocket write.
 - Agent collection, controller persistence, dispatch rejection, API exposure, and Web Admin rendering now use this snapshot as the product capability boundary. Runtime session summaries are diagnostic metadata, not the dispatch gate source of truth.
 
@@ -555,6 +564,39 @@ agent는 실행 전에 최소한 다음을 확인해야 한다.
 
 MVP agent는 agent data directory의 local file-backed nonce replay store를 사용해 restart 이후에도 consumed nonce를 거부한다. Replay store를 읽거나 기록할 수 없으면 task validation은 fail-closed로 종료되고 task execution으로 이어지지 않는다. 장시간 live streaming은 후속 hardening 범위다.
 
+### Full-context signing profile
+
+The wire remains v2 with the same fields. `payload_hash` is a legacy field name: it carries
+an Ed25519 signing **preimage**, not a digest. The accepted profile is `fleet-task-context-v1:`.
+Both Agent task receivers recompute it from the actual envelope and task and require exact
+agreement in addition to controller trust, signature, target, expiry and durable nonce checks.
+Mismatch or an older profile yields `invalid_signature` before admission, provider access or execution.
+
+The prefix is followed by UTF-8 netstrings (`<decimal UTF-8 byte length>:<value>,`) in this order:
+Job ID, task ID, target Agent ID, issued-at milliseconds, expires-at milliseconds, nonce,
+then task kind and the fields below. Decimal integers have no leading zeroes; booleans are `0`/`1`.
+
+| Kind | Ordered execution fields |
+| --- | --- |
+| `command` | program; argument count; each argument separately (including empty arguments); timeout milliseconds; maximum output bytes |
+| `drift_check` | exact policy document |
+| `runbook_execution` | exact Runbook document (including preview flags/references); timeout milliseconds; confirmed-high-risk boolean |
+
+Before creation is signed, Application fixes issued/expiry times to whole Unix seconds, matching
+existing repository precision. The envelope is then transmitted as milliseconds and the Agent
+compares those exact values; changing even one millisecond invalidates the binding. Persistence
+never rewrites a signature. Durations use the existing wire millisecond precision.
+The canonical encoding is owned by `fleet-domain::task_signing`; its UTF-8 vector is tested.
+
+Controller and Agents must be upgraded together. Legacy `command:`, `drift_check:` and `runbook:`
+preimages are not execution authority. Existing pending rows retain their document, identity,
+nonce, timestamps and signature; normal delivery/rejection records `invalid_signature` and no
+automatic re-signing or rerun occurs. Completed rows and journals/receipts remain unchanged.
+A retry is a separately requested and approved new Job. There is no mixed-profile fallback.
+For rollback, stop dispatch and all Agents first, retain the database/journal backup and use a
+matching Controller/Agent build; reverting a binary does not convert or authorize pending jobs.
+This cutover does not waive storage migration, backup validation or receipt/replay safeguards.
+
 ## Assignment Lifecycle, Output, and Result
 
 ### Active v2 output report and stored-report receipt
@@ -573,7 +615,8 @@ The authenticated Controller WebSocket handles `lifecycle` TaskAck/TaskStarted/T
 `task-ack`, `task-started`, and `task-rejected`. It verifies the authenticated Agent and stored Assignment owner, then atomically
 commits TaskAck's `dispatched -> accepted`, TaskStarted's `accepted -> started`, or TaskRejected's
 `dispatched -> rejected` transition, the Job aggregate, one redacted Job audit, and the inbox marker.
-TaskRejected stores the typed reason code plus redacted reason on the Assignment. Exact retries replay
+TaskRejected stores the typed reason code plus redacted reason on the Assignment; for a remediation
+execution its failed request transition and Policy audit join the same commit. Exact retries replay
 the same receipt without another transition or audit; terminal rows and mismatched owners fail closed. Output reports use the strict `{stream, sequence, data}` body and
 atomically commit the output chunk with the inbox marker. A final result requires strict
 `{exit_code, status, reason, artifacts, output}` fields and an `output` summary containing
@@ -581,7 +624,7 @@ atomically commit the output chunk with the inbox marker. A final result require
 no-artifact Runbook, and artifact-bearing persistent Runbook finals are supported. Artifact metadata
 is validated before staging; an included body must match its declared size and SHA-256 and fit the
 body limit. Metadata-only artifacts remain valid, but do not imply that a body is retrievable.
-For persistent Command and no-artifact Runbook jobs, the Controller verifies each stored stream is exactly the contiguous sequence
+For persistent Command and supported ordinary Runbook jobs, including artifact finals, the Controller verifies each stored stream is exactly the contiguous sequence
 `[0, count)` before it commits final effects or issues a receipt. Missing, gapped, or extra chunks
 leave the final inbox report pending for retry. A truncated result cannot be reported as
 succeeded. Its Job audit records only the two counts and truncation flag, never output bytes. This
@@ -603,15 +646,16 @@ and fails closed.
 Persistent DriftCheck uses a strict `drift_evidence` body with only `status`, `expected`, and `actual`;
 policy identity, version, purpose, and ownership are read from Controller-stored Job/Assignment data.
 The Agent commits the exact report to its local SQLite journal before send and retains it until the
-current-session signed `stored` receipt is verified. The Controller commits correlated drift evidence,
-its required redacted audit, an eligible remediation proposal and its audit when applicable, and the
-inbox marker in one SQLite transaction. Exact retries replay the receipt; changed bytes, owner mismatch,
+current-session signed `stored` receipt is verified. The Controller atomically commits the drift
+observation, redacted audit, and inbox marker. An owned raw-policy Job produces an uncorrelated
+observation. A correlated observation may also commit an eligible remediation proposal and its audit
+in the same transaction. Exact retries replay the receipt. Changed bytes, owner mismatch,
 or provenance mismatch fail closed. This evidence receipt confirms only the evidence and required
 effects were stored: it does not mark the Job/Assignment successful or replace the separate `TaskResult`.
 
 The persistent CLI Agent uses this live path for TaskAck, TaskStarted, and TaskRejected on Command, Runbook, and
-Drift assignments, DriftCheck evidence, Command/no-artifact Runbook stdout/stderr chunks, no-artifact
-Command/Runbook finals, and artifact-bearing Runbook finals:
+Drift assignments, DriftCheck evidence, Command/ordinary Runbook stdout/stderr chunks and finals,
+and secret-bearing metadata-only Runbook reports:
 it commits each exact body and stable report key to its local
 journal before send, then retries pending rows after reconnect. The WebSocket envelope receives a
 fresh message/correlation identity per session; the report key and body remain stable. Persistent-task
@@ -619,17 +663,19 @@ summary counts advance only after the local journal confirms each output append;
 is uncertain, the Agent does not guess the count or append a final report. The Agent
 checks receipt session identity, current namespace and epoch, exact pending report identity/digest,
 signing time and pinned/rotated Controller Ed25519 trust before submitting journal cleanup for
-journaled reports. Artifact-producing Runbook output and final reports are intentionally ephemeral:
-the final uses a strict v2 `FinalResult` report, but neither its bytes nor its receipt are retained
-by the Agent journal. Therefore a disconnect before Controller inbox staging can lose that report;
-the Controller receipt confirms a committed effect but does not create Agent-side replay. A pending
-Controller inbox row remains available for an exact report retry, but automatic pending-row recovery
-is not implemented. The direct one-shot `agent heartbeat --once` handler remains on its separate
-legacy `TaskResult` path.
+journaled reports. Ordinary body-bearing template output/finals are also journaled before send:
+stable artifact IDs and exact rendered bytes survive pre-inbox disconnect/restart without reading
+or applying the host file again. Whole-Runbook encoded/accounted bounds and a known non-final
+report floor are checked before durable admission/start; see [storage](storage.md#ordinary-template-artifact-report-journal).
+A crash before final commit reports outcome unknown and never reruns the task. A staged Controller
+row alone cannot authorize cleanup. Supported pending finals have bounded startup/periodic recovery.
+
+The secret-bearing Runbook subset now has Agent admission/start reservation and durable metadata-only
+output/final bytes with stable artifact IDs (512 KiB final limit). It does not retain rendered bodies or general primitive stdout/stderr from a secret-bearing Runbook; safe step summaries and metadata remain.
+Controller canonical classification rejects any optional secret body (including Some(empty)) and metadata above 512 KiB before staging/put. Late body-free secret metadata can receive a terminal-preserving G2/dispatched-cancel disposition and stored receipt without changing existing artifacts. Persistent provider preparation and bounded private-file cleanup are connected; scoped HTTPS/two-Linux acceptance is recorded in [SEC-002](../.docs/domains/security/features/SEC-002-openbao-kv-v2.md) and phase013. This is not whole-release or all-report-path acceptance. All task kinds now bind full envelope context and every execution input using the signing profile below; old signing profiles are rejected without automatic re-signing.
 Persistent DriftCheck evidence and terminal TaskResult are now distinct journaled v2 reports: evidence
 does not complete the Assignment, while its final-result report applies the terminal effect. Lifecycle
-events other than TaskAck, TaskStarted, and TaskRejected, artifact/follow-up effects, rejected-receipt
-disposition UX, and Drift execution recovery remain unsupported.
+events other than TaskAck, TaskStarted, and TaskRejected, rejected-receipt disposition UX, and Drift execution recovery remain unsupported. Active remediation final transitions have scoped SQLite and Linux verification.
 
 `fleet-protocol::receipt` now defines a signed receipt statement shape and canonical signing
 preimage. Its domain-separated `fleet:report-receipt:v2:` prefix and byte-length-framed fields bind
@@ -642,12 +688,12 @@ trust, the accepted namespace/epoch and exact pending report before ACK cleanup.
 `stored` disposition can authorize cleanup. A `rejected` disposition fails closed and retains the
 report; explicit conflict handling remains future work. Namespace/epoch persist in Controller
 schema v23 and actual restore rotates the epoch. Namespace and Agent ID bind the local journal owner;
-the current authenticated epoch is used for receipt verification. This does not recover output already
-confirmed and deleted after a Controller backup snapshot. A still-pending exact journal report can be
+the current authenticated epoch is used for receipt verification. An older backup cannot recover
+output the Controller stored after the snapshot and the Agent removed after verifying a signed
+storage receipt. A still-pending exact journal report can be
 replayed after restore: the Controller rechecks its authenticated owner and digest, avoids repeating a
 committed effect, and issues a receipt bound to the current epoch. A prior-epoch receipt cannot clean
-the Agent journal; a missing owner or assignment is not ACKed. This is not recovery for reports already
-deleted by Agent ACK cleanup before the restored snapshot was taken.
+the Agent journal. Reports with a missing owner or assignment remain unacknowledged.
 
 The Controller Application layer now has a separate incoming-report admission contract: the
 authenticated Agent ID and local namespace must match the report key and the encoded body must
@@ -657,30 +703,37 @@ TaskStarted effect handling are connected for the live `lifecycle` class, correl
 eligible proposal effects for `drift_evidence`, output effects for `output`, and supported Command,
 Runbook, and DriftCheck final-result effects for `final_result`. Artifact-bearing Runbook final reports
 stage validated artifact bodies in the local immutable store and atomically commit artifact metadata,
-Assignment/Job/audit effects, and the inbox marker in SQLite. Prepared remediation final-result
-follow-up remains unconnected.
-Persistent Command and no-artifact Runbook final reports
-now verify exact contiguous stored output prefixes; this does not prove every task-execution byte was
-captured. Persistent DriftCheck evidence and its terminal final result use separate durable reports;
-artifact-producing Runbook output remains outside the Agent journal. A bounded SQLite recovery read
-can retrieve pending final-result bytes after reopen, verifying digest and Assignment ownership.
-Controller startup and the periodic worker use this read to apply supported effects; receipt
-authority follows the committed transaction and signed receipt persistence. Optional artifact-body
-puts occur before that DB transaction and are idempotent on exact retry. Output gaps, unsupported
-effects, terminal Assignments, and corrupt rows fail closed and remain pending. There is no Agent
-journal replay for an artifact-bearing Runbook report, so a pre-inbox disconnect remains unrecoverable.
-File-only orphans can remain after a failed/abandoned effect.
+Assignment/Job/audit effects, and the inbox marker in SQLite. The handler also prepares a canonical remediation transition for active final reports. Scoped A-2 verification covers a single SQLite Controller and persistent Linux Agents.
+
+The [RES-003 implementation](../.docs/domains/execution/features/RES-003-artifact-recovery.md)
+uses the existing v2 body/signing/receipt fields and limits for ordinary template artifacts. It adds
+no wire version, fallback, REST endpoint or retention policy. Persistent Command and ordinary
+Runbook finals verify exact contiguous stored output prefixes; this does not prove every execution
+byte was captured. DriftCheck evidence and its terminal result remain separate durable reports.
+
+A bounded SQLite recovery read verifies pending final bytes/digest and Assignment ownership after
+reopen. Startup and the periodic worker apply supported effects, then persist/queue signed receipts.
+For ordinary artifact finals, canonical profile/owner/output/terminal guards run inside the same
+transaction before deferred bounded local file publication. Matching committed duplicates perform
+no new put. Eligible late G2/dispatched-cancel finals commit only a terminal-preserving disposition:
+no new artifact body/metadata, one redacted audit and digest marker, inbox body cleared, then a
+signed current-epoch stored receipt. Eligible dispatched remediation cancellations and G2 outcomes use the same no-effect disposition; other terminal or invalid reports remain pending and fail closed. Normal file puts are immutable/idempotent; failed DB commit can still leave a file-only
+orphan because filesystem and DB are separate durability boundaries.
 Prepared remediation execution status and audit share the transaction, leaving a
 durable `succeeded_pending_verify` recovery intent for the existing bounded verification worker.
 Drift-check verification final Assignment/Job/audit/inbox effects now commit atomically as a
 separate library path. The live `drift_evidence` report commits its correlated drift row, redacted audit,
 eligible proposal effects, and inbox marker after exact bytes, authenticated Agent/Assignment, and
-stored policy provenance checks. A final result and evidence can arrive in either order; duplicates
-create no new effects. Neither report alone resolves remediation. If both effects are committed, a bounded Controller
-startup scan now joins the persisted successful final and fresh compliant evidence through the
-existing resolution use case. It does not recover still-pending inbox bodies or retry periodically;
-prepared artifact effects for persistent Runbook finals are live, while remediation final-result
-follow-up remains outside the v2 report handler.
+stored policy provenance checks. The live final and evidence handlers each invoke the existing resolution
+use case after committing their report, so either arrival order can resolve the original drift once both
+the successful execution and verification finals plus exact verification-task compliant evidence exist.
+The persisted verification Job and evidence `checked_at` must be no earlier than execution completion;
+timestamp equality is allowed because persisted timestamps have one-second precision. The v2 evidence
+body carries no timestamp: the Controller records its receive time as `checked_at`. Successful persisted
+assignment states and exact Job/Task correlation are also required. Exact replays do not repeat resolution or audit.
+Neither report alone resolves remediation. A bounded Controller startup scan also joins persisted pairs.
+That scan does not recover still-pending inbox bodies or retry periodically;
+prepared artifact effects for persistent Runbook finals and active remediation transitions are connected to the v2 report handler.
 
 The Controller now has a separate stored-receipt issuance helper. It accepts only `Committed` or
 `AlreadyCommitted` inbox-effect outcomes, binds the resulting digest to the current durable
@@ -699,7 +752,7 @@ signature afterward. Pending, mismatched digest/owner/epoch, and stale-epoch can
 The Agent accepts the previous signer only during its configured trust grace. For SQLite TaskAck/TaskStarted/TaskRejected,
 DriftEvidence, output, and supported final-result reports, the live WebSocket handler queues that receipt after
 persistence. The persistent Agent consumes it only as permission to clean the exact acknowledged
-journal row; an artifact-bearing Runbook report has no Agent journal row to clean and is not retained
+journal row; a public/body-bearing artifact Runbook report has no Agent journal row to clean and is not retained
 for receipt-driven replay.
 
 Controller schema v26 expands the SQLite inbox class check to include `drift_evidence`; it preserves
@@ -708,21 +761,26 @@ foreign key intact.
 
 ### Current delivery limits
 
-- Persistent TaskAck, TaskStarted, and TaskRejected for Command/Runbook/Drift assignments, DriftCheck evidence and terminal result, Command stdout/stderr, no-artifact Runbook stdout/stderr, and no-artifact Command/Runbook final results use the Agent journal and active v2 receipt path. Each report is committed locally before send and retained until a matching signed `stored` receipt is verified. TaskAck acceptance, TaskStarted start, and a pre-execution TaskRejected transition each commit with the Job aggregate, audit, and inbox marker; TaskRejected applies only to an owned `dispatched` Assignment and stores a redacted reason. DriftEvidence uses Controller-stored provenance and atomically commits the drift row, required audit, eligible remediation proposal effects and inbox marker. Its receipt does not mark the Job/Assignment successful. The separate DriftCheck final result applies the terminal status with its own exact receipt. Terminal Assignment state is never downgraded. Persistent Command and no-artifact Runbook finalization verifies exact per-stream `[0, count)` storage before its receipt and rejects a truncated success; this does not prove every task-execution byte was captured or guarantee exactly-once effects.
-- Artifact-bearing persistent Runbook finals use the authenticated strict v2 `FinalResult` report. Controller size/checksum validation and owner checks precede an idempotent local body put; artifact metadata, Assignment/Job/audit effects, and the inbox marker then commit in one SQLite transaction, and the signed stored receipt is persisted afterward. A bounded SQLite startup pass and periodic worker retry up to 100 pending reports/8 MiB per effect scan, revalidate exact staged bytes and ownership, and queue committed receipts through an active session's single writer. It separately scans up to 100 committed final identities missing receipt bytes using only key/digest and persists those receipts without repeating effects. Output gaps, corruption, unsupported follow-up, and terminal Assignment state fail closed and remain pending. Postgres report handling/recovery is unsupported. The Agent does not journal artifact bodies or this final report, so disconnect before inbox staging can lose it. File-only orphans can remain across a failed/abandoned transaction; DB and filesystem are not atomic. This receipt is Controller commit confirmation, not end-to-end Agent replay or exactly-once execution.
-- The direct one-shot `agent heartbeat --once` handler remains on the separate ephemeral `TaskResult` payload; those socket writes are not durable Controller receipts. DriftCheck evidence and terminal TaskResult are durable on persistent sessions, but Drift execution recovery and remediation final-result follow-up remain pending.
-- Persistent Command and no-artifact Runbook execution records admission and start intent; a new process or idle runtime after prior task-owner exit journals `agent_interrupted_before_start` or `execution_outcome_unknown` as a failed final result without reexecution. The local execution record tracks committed stdout/stderr sequence counts in the same SQLite transaction as each output report, so output receipt cleanup cannot make a recovery final contradict Controller coverage. Final reports must match those counts. Reconnect during a live task skips recovery. Artifact-producing Runbook, direct one-shot, and Drift execution recovery remain outside this path.
+- Persistent TaskAck, TaskStarted, and TaskRejected for Command/Runbook/Drift assignments, DriftCheck evidence and terminal result, Command stdout/stderr, no-artifact Runbook stdout/stderr, and supported Command/ordinary Runbook final results (including plain template artifacts) use the Agent journal and active v2 receipt path. Each report is committed locally before send and retained until a matching signed `stored` receipt is verified. TaskAck acceptance, TaskStarted start, and a pre-execution TaskRejected transition each commit with the Job aggregate, audit, and inbox marker; TaskRejected applies only to an owned `dispatched` Assignment and stores a redacted reason. DriftEvidence uses the Controller-stored task and any verified policy provenance and atomically commits the drift row, required audit, eligible remediation proposal effects and inbox marker. Its receipt does not mark the Job/Assignment successful. The separate DriftCheck final result applies the terminal status with its own exact receipt. Terminal Assignment state is never downgraded. Persistent Command and supported ordinary Runbook finalization verifies exact per-stream `[0, count)` storage before its receipt and rejects a truncated success; this does not prove every task-execution byte was captured or guarantee exactly-once effects.
+- Ordinary artifact-bearing persistent Runbook finals use the existing strict v2 `FinalResult` and exact Agent journal replay. Controller owner/profile/output/terminal guards precede a deferred immutable local put inside the canonical SQLite transaction; metadata/Assignment/Job/audit/inbox commit before the signed receipt. Exact committed duplicates skip put/effects. Bounded SQLite startup/periodic recovery and committed-final receipt recovery remain active. Eligible G2/dispatched-cancel late reports receive the no-effect disposition above; other terminal states remain fail-closed. Postgres report recovery, orphan GC and filesystem/DB atomicity are not provided. Receipt confirms durable storage/disposition, not execution success or exactly-once effects.
+- DriftCheck evidence and terminal TaskResult are durable on persistent sessions, but Drift execution recovery remains unsupported. Remediation verification is covered by the [scoped acceptance](feature-matrix.md#remediation-result-and-verification-scoped-acceptance).
+
+  The confirmed [RES-003 A-2 plan](../.docs/domains/execution/features/RES-003-remediation-verification.md)
+  addresses remediation's live final-effect/verification connection and eligible canceled/G2 no-effect
+  late dispositions. The implementation is under acceptance; the existing wire version, receipt fields and live limits remain the baseline.
+- Persistent Command and ordinary Runbook execution records admission and start intent; a new process or idle runtime after prior task-owner exit journals `agent_interrupted_before_start` or `execution_outcome_unknown` as a failed final result without reexecution. The local execution record tracks committed stdout/stderr sequence counts in the same SQLite transaction as each output report, so output receipt cleanup cannot make a recovery final contradict Controller coverage. Final reports must match those counts. Reconnect during a live task skips recovery. Secret-bearing Runbooks retain their body-free profile; Drift execution recovery remains separate.
 - Agent journal schema v4 adds DriftEvidence while preserving v3 report rows and bytes; v3 persists stream counts. Upgrading a v2 journal with a `StartIntent` still active is rejected before changing its schema or stored reports; finish or reconcile that execution under the existing Agent first, then upgrade. This protects the final output-coverage contract and is separate from unsupported old wire-protocol compatibility.
 - The active v2 session decoder ignores unknown fields on known payloads but rejects unknown message types. Ignoring a proposed capability field does not negotiate support for a new acknowledgement message.
 - The legacy direct `TaskResult` path can commit the Assignment terminal status before artifact storage, Job aggregation, and audit complete. If artifact storage fails, reopening the store and replaying that result follows the terminal-assignment ignore path rather than repairing the missing effects. Persistent artifact-bearing Runbook finals now use the v2 inbox effect transaction; see `authenticated_artifact_final_result_commits_prepared_body_and_replays_receipt` and the [storage contract](storage.md).
-- TaskRejected/TaskResult require the authenticated Agent and claimed Job to match the stored Assignment owner inside the transition transaction. A mismatch leaves the Assignment unchanged and is Security-audited. Persistent TaskAck, TaskStarted, and TaskRejected use the owner-bound durable report path; the durable report path also carries Command final results and no-artifact Runbook final results.
-- A matching no-artifact persistent Command, Runbook, or DriftCheck final report that arrives after SQLite G2 recovery has marked its owned Assignment `failed/execution_outcome_unknown` receives a durable late disposition and signed `stored` receipt. The Controller records one redacted first-arrival audit and preserves the existing Assignment/Job terminal state; an exact retry replays the same receipt without repeating effects or audit. Command/Runbook reports require exact output coverage; DriftCheck reports require a no-artifact Job without remediation follow-up. Artifact-bearing Runbook reports and unrelated job classes remain fail-closed after a terminal Assignment. This is not an execution-success override or an exactly-once guarantee. One-shot final delivery, artifact-report Agent replay/automatic inbox recovery, Drift execution recovery, proof that every task-execution byte was captured, cross-epoch reconciliation for reports already ACK-cleaned before backup, and lossless backup recovery remain unsupported.
+- TaskRejected/TaskResult require the authenticated Agent and claimed Job to match the stored Assignment owner inside the transition transaction. A mismatch leaves the Assignment unchanged and is Security-audited. Persistent TaskAck, TaskStarted, and TaskRejected use the owner-bound durable report path; the durable report path also carries Command and ordinary Runbook final results, including template artifacts.
+- A matching no-artifact persistent Command, Runbook, or DriftCheck final report that arrives after SQLite G2 recovery has marked its owned Assignment `failed/execution_outcome_unknown` receives a durable late disposition and signed `stored` receipt. The Controller records one redacted first-arrival audit and preserves the existing Assignment/Job terminal state; an exact retry replays the same receipt without repeating effects or audit. Command/Runbook reports require exact output coverage; DriftCheck reports require a no-artifact Job without remediation follow-up. Canonical ordinary non-secret artifact Runbooks and previously dispatched remediation Runbooks have the same restricted G2 disposition; late artifacts are not published and secret-bearing reports remain body-free. Unrelated job classes and other terminal reasons remain fail-closed. This is not an execution-success override or an exactly-once guarantee. One-shot final delivery, Drift execution recovery, proof that every task-execution byte was captured, cross-epoch reconciliation for reports already ACK-cleaned before backup, and lossless backup recovery remain unsupported.
 - A matching TaskAck/TaskStarted/TaskRejected that arrives after SQLite G2 has set its owned Assignment to `failed/execution_outcome_unknown` receives a late lifecycle disposition: the Controller atomically records one redacted Job audit and commits the inbox marker, without changing the Assignment, Job aggregate, or G2 reason, then persists and returns a signed `stored` receipt. Exact retry replays that receipt, so the Agent can clean the report and continue ordered replay. The receipt confirms durable report disposition, not acceptance, execution, or success. Owner mismatch and conflicting body remain fail-closed; the additional dispatched-cancellation exception is described below.
-- A previously dispatched Assignment that the Controller has already marked `canceled` can receive a late final report from its authenticated owner. For no-artifact Command/Runbook Jobs without remediation follow-up, the Controller verifies exact body identity and stored output coverage, commits one `assignment_canceled_final_result_received` audit and the inbox disposition, then persists/replays a signed `stored` receipt. A valid `succeeded`, `failed`, `canceled`, or `timed_out` report can race cancellation; none changes the canonical canceled Assignment, its original reason/completion time, or the Job aggregate. Truncated success remains invalid. TaskAck/TaskStarted/TaskRejected racing the same dispatched cancellation use `assignment_canceled_lifecycle_report_received` and likewise apply no state transition. Undispatched canceled work, other terminal states/reasons, conflicting bodies, owner mismatches, and artifact/remediation/DriftCheck final effects are outside this exception. Stored means durable disposition, not permission to execute, execution success, or authority to rerun a task.
+- A previously committed artifact final can precede replay of older ACK/Started reports. If the exact namespace/Agent/Job/Task already has a committed `final-result` inbox marker and its dispatched Assignment is `succeeded`, `failed`, or `expired`, late ACK/Started receives the same terminal-preserving disposition (`final_result_already_committed`) and a stored receipt. This prevents an older lifecycle report from blocking later reports after reconnect. A terminal row alone is insufficient; TaskRejected, mismatched owners and changed bodies remain rejected. No artifact is reapplied; artifact replay uses the separately committed exact Agent report.
+- A previously dispatched Assignment that the Controller has already marked `canceled` can receive a late final report from its authenticated owner. For no-artifact Command/Runbook Jobs or canonical ordinary non-secret artifact Runbooks without remediation follow-up, the Controller verifies exact body identity and stored output coverage, commits one `assignment_canceled_final_result_received` audit and the inbox disposition, then persists/replays a signed `stored` receipt. A valid `succeeded`, `failed`, `canceled`, or `timed_out` report can race cancellation; none changes the canonical canceled Assignment, its original reason/completion time, or the Job aggregate. Truncated success remains invalid. TaskAck/TaskStarted/TaskRejected racing the same dispatched cancellation use `assignment_canceled_lifecycle_report_received` and likewise apply no state transition. Dispatched remediation cancellations also receive a redacted no-effect disposition without changing the request or artifacts. Undispatched canceled work, other terminal states/reasons, conflicting bodies, owner mismatches and DriftCheck final effects are outside this exception. Ordinary late artifacts are never put or published. Stored means durable disposition, not permission to execute, execution success, or authority to rerun a task.
 
 - TaskRejected is a pre-execution event and only transitions `dispatched -> rejected`; a report against another active Assignment state also fails closed and remains pending. Repeated admission of an already recorded Command reuses its existing durable result reports rather than producing a second TaskRejected. These guards prevent a replay refusal from replacing an uncertain execution result.
 
-WebSocket write 성공은 agent가 task를 수락하거나 실행했다는 뜻이 아니다. Controller는 dispatch write 성공 시 assignment를 `dispatched`로만 저장한다. Persistent v2 session의 TaskAck, TaskStarted, TaskRejected는 위 `Lifecycle` report 경로를 사용하며, direct one-shot의 `task_ack`/`task_started`/`task_rejected` JSON은 별도의 control path 형식이다.
+WebSocket write 성공은 agent가 task를 수락하거나 실행했다는 뜻이 아니다. Controller는 dispatch write 성공 시 assignment를 `dispatched`로만 저장한다. Persistent v2 session의 TaskAck, TaskStarted, TaskRejected는 위 `Lifecycle` report 경로를 사용하며, Controller의 legacy `task_ack`/`task_started`/`task_rejected` 처리는 별도의 control message 형식을 사용한다.
 
 Agent lifecycle events:
 
@@ -846,3 +904,37 @@ Controller는 `task_result.status`가 있으면 이를 우선 사용한다. `suc
 ```
 
 `detail`에는 payload 원문이나 secret을 넣지 않는다. 실패 사유 중심의 짧은 문자열만 허용한다.
+
+## New-work guard compatibility in metrics — partial
+
+The existing v2 `MetricsSnapshot.body` JSON namespace declares
+`{"fleet_storage":{"profile":"fleet_storage_v1", ...}}`. This marker declares guard implementation
+support only; reported free bytes are never execution authority. It adds no envelope, task signature,
+receipt field or database schema and does not restore v1 interoperability.
+
+The Controller starts every registered/replaced session Unknown. Only metrics whose header and payload
+Agent IDs match the authenticated current connection may establish support. A missing, malformed,
+duplicate-known-field or unsupported profile clears that connection's prior support; non-metrics
+messages leave it unchanged. Stored metrics and old connections cannot establish new-session support.
+The Controller rechecks this state under its registry lock immediately before enqueueing a new task.
+Compatibility deferral preserves the queued envelope and deadline, releasing only an unsent claim.
+A supported current declaration triggers bounded dispatch for its own Agent so unrelated unsupported
+backlog does not hide it. Existing report replay, signed receipt, cancellation and trust control
+transmission remain independent. Physical admission still requires fresh local Controller/Agent checks.
+
+Controller enforcement and persistent Command local admission/start/first-effect checks are connected.
+Command pressure before new admission uses the existing `TaskRejected` / `local_policy` body. After its
+new admission, a start/first-effect refusal stores a failed final; expiry at this boundary uses the safe
+reason `task_expired_before_execution`. These are not successful host execution or a retry grant.
+If that report cannot be confirmed stored, the Agent returns an error and does not invent a terminal success.
+Runbook guarded admission/start is connected too. Secret preparation follows the initial check, with a
+new local sample and original-expiry check after preparation before host execution. Drift uses the same
+existing LocalPolicy refusal before its first probe and a failed final if evidence becomes stale during
+its Started-report wait. No Drift execution-journal/recovery profile is added.
+An exact signed live or retained-result redelivery preserves the original reports and execution count.
+Transport message IDs/timestamps do not create a new delivery intent. Conflicting signed context/input
+emits the body-free SecurityEvent action `task_delivery_conflict`; it cannot replace the original owner
+with an AgentBusy/replay rejection. Retained lookup failures fail closed. Final stored-receipt cleanup
+still releases the completed local row/body, with durable nonce replay rejection preventing execution
+after cleanup; old results are not reconstructed. This changes no wire field or receipt statement.
+The guarded persistent runtime now produces this declaration in initial and periodic metrics. The public HTTP Controller identity adds optional `storage_guard_profile: "fleet_storage_v1"`. The Agent resets peer support at each connect/disconnect, parses identity authentication strictly and profile compatibility separately, and activates support only after authentication/journal binding. Missing, malformed, duplicate or unsupported profile denies only new execution through LocalPolicy; exact retained-result replay and signed receipt cleanup remain available. Invalid identity/TLS fields and fingerprint mismatch still reject connection. No auth challenge, task nonce or v2 envelope/receipt field changes. Bounded numeric diagnostics now accompany the profile in the Agent metrics body: separate capacity/usage timestamps, state/reason, quality/freshness, per-snapshot volume aliases, fixed components, growth and logical journal used/limit/reserve. All integer values are canonical decimal strings (signed deltas separately); unknown is null and partial usage has no exact total. The HTTP Controller diagnostic uses an explicit separate projection. The Protocol decoder borrows the namespace, caps the whole metrics body at2MiB and the namespace at16KiB, then checks duplicate/unknown fields, exact canonical u64/signed-delta strings, required nullable fields, fixed roles, timestamp consistency and array budgets. It returns no raw error/body diagnostics. The Controller projects only the latest HTTP namespace through the Application model at read time, retaining Agent-reported restrictions; missing/unsupported metadata has null profile/unknown/unsupported, while malformed or oversized metadata is unknown/invalid_observation. Original stored telemetry and paged history are unchanged. The HTTP diagnostic cannot establish current-session compatibility or admission. Scoped real Linux old-feature-peer checks passed: new work is deferred/refused while exact retained reports and receipt cleanup remain available. Both peers use wire v2; this adds no v1 fallback.

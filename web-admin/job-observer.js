@@ -5,7 +5,7 @@ import { OutputReadError } from "./job-output-reader.js";
 /** @typedef {Record<string, unknown> & { id: string, status: string }} ObservedJob */
 /** @typedef {{ kind: string, status: number | null, retryable: boolean }} ObservationError */
 /** @typedef {{ phase: string, jobId: string, job: ObservedJob | null, chunks: readonly unknown[], output:Readonly<import('./job-output-reader.js').OutputReadSnapshot>|null, lastUpdatedAt: number | null, retryAt: number | null, error: Readonly<ObservationError> | null, attempt: number }} ObservationSnapshot */
-/** @typedef {{ now: () => number, setTimeout: (callback: () => void, delay: number) => number, clearTimeout: (id: number) => void }} ObserverClock */
+/** @typedef {import('./types/ui-clock.js').TimerClock & {now:()=>number}} ObserverClock */
 /** @typedef {{ getJob: (id: string, options: { signal: AbortSignal }) => Promise<unknown>, getJobOutput: (id: string, options: { signal: AbortSignal }) => Promise<unknown> }} JobReadApi */
 
 const POLL_INTERVAL_MS = 1000;
@@ -70,9 +70,9 @@ export function createJobObserver({ api, isTerminal, onChange, clock = browserCl
   let disposed = false;
   let failures = 0;
   let terminalCandidate = false;
-  /** @type {number | null} */
+  /** @type {import('./types/ui-clock.js').TimerHandle | null} */
   let timer = null;
-  /** @type {{ controller: AbortController, deadline: number } | null} */
+  /** @type {{ controller: AbortController, deadline: import('./types/ui-clock.js').TimerHandle } | null} */
   let activeRead = null;
 
   function invalidate() {
@@ -129,7 +129,7 @@ export function createJobObserver({ api, isTerminal, onChange, clock = browserCl
       if (!Array.isArray(chunks)) throw new InvalidObservationResponse();
       return { job, chunks, output };
     })();
-    /** @type {number | null} */
+    /** @type {import('./types/ui-clock.js').TimerHandle | null} */
     let nextDelay = null;
     try {
       const result = await Promise.race([read, canceled]);

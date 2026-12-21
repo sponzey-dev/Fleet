@@ -96,6 +96,17 @@ pub(super) fn job_provenance(
 
 type HttpFailure = (u16, &'static str);
 
+#[derive(Debug)]
+enum CatalogHttpError {
+    Http(HttpFailure),
+    Storage(fleet_application::storage_admission::StorageAdmissionError),
+}
+impl From<HttpFailure> for CatalogHttpError {
+    fn from(failure: HttpFailure) -> Self {
+        Self::Http(failure)
+    }
+}
+
 fn target_error(error: CatalogTargetError) -> HttpFailure {
     match error {
         CatalogTargetError::UnknownAgent | CatalogTargetError::DisabledAgent => {
@@ -126,16 +137,21 @@ fn creation_error<R, S>(error: CreateCatalogRunbookJobError<R, S>) -> HttpFailur
 
 /// Authenticates, validates and commits before considering dispatch. Errors expose
 /// classified codes only; uncertain POST responses must be reconciled by Job ID.
-pub(super) fn create_http(request: &str, state: &ControllerAppState) -> String {
-    match create(request, state) {
+pub(super) fn create_http(
+    request: &str,
+    state: &ControllerAppState,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> String {
+    match create(request, state, storage) {
         Ok(body) => no_store(response(201, "application/json", &format!("{body}\n"))),
-        Err((403, "forbidden_job_create")) => {
+        Err(CatalogHttpError::Storage(error)) => crate::storage_runtime::rejection_response(error),
+        Err(CatalogHttpError::Http((403, "forbidden_job_create"))) => {
             no_store(forbidden_response(AdminPermission::JobCreate))
         }
-        Err((403, "forbidden_catalog_read")) => {
+        Err(CatalogHttpError::Http((403, "forbidden_catalog_read"))) => {
             no_store(forbidden_response(AdminPermission::PolicyRead))
         }
-        Err((status, code)) => {
+        Err(CatalogHttpError::Http((status, code))) => {
             let output = no_store(response(
                 status,
                 "application/json",
@@ -162,7 +178,11 @@ pub(super) fn create_http(request: &str, state: &ControllerAppState) -> String {
     }
 }
 
-fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailure> {
+fn create(
+    request: &str,
+    state: &ControllerAppState,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> Result<String, CatalogHttpError> {
     let unavailable = (500, "catalog_job_creation_unavailable");
     let invalid = (400, "invalid_catalog_job");
     let mut store = state.store.lock().map_err(|_| unavailable)?;
@@ -172,10 +192,10 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
     // Both permissions are enforced here because this route owns a mutable-store
     // boundary outside the shared read-only fallback dispatcher.
     if !context.allows(AdminPermission::JobCreate) {
-        return Err((403, "forbidden_job_create"));
+        return Err((403, "forbidden_job_create").into());
     }
     if !context.allows(AdminPermission::PolicyRead) {
-        return Err((403, "forbidden_catalog_read"));
+        return Err((403, "forbidden_catalog_read").into());
     }
     if request
         .lines()
@@ -183,7 +203,7 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
         .and_then(|l| l.split_whitespace().nth(1))
         != Some("/api/jobs/catalog-runbook")
     {
-        return Err(invalid);
+        return Err(invalid.into());
     }
     let input: CatalogRunbookJobRequest =
         serde_json::from_str(request_body(request)).map_err(|_| invalid)?;
@@ -199,7 +219,7 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
             .and_then(|v| i64::try_from(v).ok())
             .is_none()
     {
-        return Err(invalid);
+        return Err(invalid.into());
     }
     let selection = if !input.target_agent_ids.is_empty() {
         CatalogJobTargetSelection::ExplicitIds
@@ -224,7 +244,7 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
         .map_err(|_| unavailable)?
         .ok_or((404, "catalog_reference_not_found"))?;
     if record.document.kind() != fleet_domain::CatalogDocumentKind::Runbook {
-        return Err(invalid);
+        return Err(invalid.into());
     }
     let runbook = fleet_domain::parse_runbook_document(&record.body).map_err(|_| invalid)?;
     let inventory = ControllerAgentInventoryRepository {
@@ -248,7 +268,7 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .is_none()
     {
-        return Err(invalid);
+        return Err(invalid.into());
     }
     for id in &targets {
         let snapshot = store
@@ -298,15 +318,19 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
             approval_request_id: approval,
             approval_expires_at: expires_at,
         },
+        storage,
     )
     .map_err(|error| match error {
         CreateCatalogRunbookJobError::Repository(
             fleet_application::AdminJobCommitError::Authorization(error),
-        ) => admin_http::failure(error, "credential_limit"),
+        ) => CatalogHttpError::Http(admin_http::failure(error, "credential_limit")),
         CreateCatalogRunbookJobError::Repository(
             fleet_application::AdminJobCommitError::DuplicateJob,
-        ) => (409, "job_already_exists"),
-        error => creation_error(error),
+        ) => CatalogHttpError::Http((409, "job_already_exists")),
+        CreateCatalogRunbookJobError::Repository(
+            fleet_application::AdminJobCommitError::Storage(error),
+        ) => CatalogHttpError::Storage(error),
+        error => CatalogHttpError::Http(creation_error(error)),
     })?;
     let needs_approval = output.approval_request.is_some();
     let result = serde_json::to_string(&CreateRunbookJobResponse {
@@ -327,7 +351,7 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
     drop(store);
     if !needs_approval {
         let store = state.store.lock().map_err(|_| unavailable)?;
-        dispatch_pending_assignments_for_created_job(&*store, &state.sessions, &job_id)
+        dispatch_pending_assignments_for_created_job(&*store, &state.sessions, &job_id, storage)
             .map_err(|_| unavailable)?;
     }
     Ok(result)
@@ -336,28 +360,62 @@ fn create(request: &str, state: &ControllerAppState) -> Result<String, HttpFailu
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::create_http;
+    use super::create_http as create_http_with_storage;
+    fn create_http(request: &str, state: &ControllerAppState) -> String {
+        create_http_with_storage(request, state, &TestAllowStorage)
+    }
     use fleet_application::{AgentRepository, CatalogRepository};
     use fleet_domain::{CatalogDocumentKind, CatalogReference, PublicCatalogUrl};
 
     const BODY: &str = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: sample\nselector: role=web\nsteps:\n  - id: collect\n    facts.collect:\n";
 
-    struct TestRoot(PathBuf);
+    struct TestRoot(
+        PathBuf,
+        Option<crate::storage_runtime::ControllerStorageBootstrap>,
+    );
     impl Drop for TestRoot {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Some(owner) = self.1.take() {
+                assert!(
+                    owner.monitor.shutdown().is_ok(),
+                    "owned catalog observer must join"
+                );
+            }
+            assert!(
+                std::fs::remove_dir_all(&self.0).is_ok(),
+                "owned catalog fixture cleanup"
+            );
         }
     }
     fn state() -> (ControllerAppState, TestRoot) {
         state_with_role("operator")
     }
     fn state_with_role(role: &str) -> (ControllerAppState, TestRoot) {
+        state_with_storage(
+            role,
+            fleet_application::storage_observation::StorageProtectionSettings::new(1, 2).unwrap(),
+        )
+    }
+
+    fn state_with_storage(
+        role: &str,
+        settings: fleet_application::storage_observation::StorageProtectionSettings,
+    ) -> (ControllerAppState, TestRoot) {
         let root = std::env::temp_dir().join(format!(
             "fleet-catalog-http-{}",
             fleet_core::generate_prefixed_ulid("test").unwrap()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let mut store = SqliteStore::in_memory().unwrap();
+        let database = root.join("fleet.db");
+        let artifacts = root.join("artifacts");
+        let mut store = SqliteStore::open(&database).unwrap();
+        let storage_owner = crate::storage_runtime::bootstrap(
+            &fleet_core::DatabaseSettings::sqlite(database).unwrap(),
+            &fleet_core::ArtifactStoreSettings::local(artifacts.clone()).unwrap(),
+            settings,
+        )
+        .unwrap()
+        .unwrap();
         store
             .insert_admin_token_hash_with_identity(&hash_token("test-token"), "operator-real", role)
             .unwrap();
@@ -397,15 +455,17 @@ mod tests {
             .unwrap();
         (
             ControllerAppState {
+                storage: Some(storage_owner.context.clone()),
                 admin_auth: None,
                 store: Arc::new(Mutex::new(ControllerStore::sqlite(store))),
-                artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
+                artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(artifacts).unwrap())),
                 identity: Arc::new(ControllerIdentity::dev_insecure()),
                 metadata: Arc::new(ControllerRuntimeMetadata::default()),
                 sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
                 catalog_sync_submitter: None,
+                verification_recovery: None,
             },
-            TestRoot(root),
+            TestRoot(root, Some(storage_owner)),
         )
     }
 
@@ -506,6 +566,43 @@ mod tests {
         drop(guard);
         drop(state);
         drop(root);
+    }
+
+    #[tokio::test]
+    async fn catalog_http_storage_pressure_or_stopped_observer_rejects_every_creation_effect() {
+        for reason in ["low_space", "unavailable"] {
+            let settings = if reason == "low_space" {
+                fleet_application::storage_observation::StorageProtectionSettings::new(
+                    u64::MAX - 1,
+                    u64::MAX,
+                )
+                .unwrap()
+            } else {
+                fleet_application::storage_observation::StorageProtectionSettings::new(1, 2)
+                    .unwrap()
+            };
+            let (state, mut root) = state_with_storage("operator", settings);
+            if reason == "unavailable" {
+                root.1.take().unwrap().monitor.shutdown().unwrap();
+            }
+            let connection = rusqlite::Connection::open_with_flags(
+                root.0.join("fleet.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let counts = || {
+                connection.query_row("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM approval_requests),(SELECT count(*) FROM audit_events),(SELECT count(*) FROM job_catalog_runbook_provenance)", [], |row| Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?,row.get::<_,u64>(3)?,row.get::<_,u64>(4)?))).unwrap()
+            };
+            let before = counts();
+            let (status, body, headers) = post(&state, "test-token", input()).await;
+            assert_eq!(status, 503, "{reason}: {body}");
+            assert_eq!(headers["cache-control"], "no-store");
+            assert_eq!(
+                body,
+                serde_json::json!({"error":"storage_pressure","reason":reason})
+            );
+            assert_eq!(counts(), before, "{reason}: no partial catalog effects");
+        }
     }
 
     fn assert_no_creation(state: &ControllerAppState) {
@@ -788,7 +885,14 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(
-                create_command_job(&raw.to_string(), &*store, &state.identity, &context).is_ok()
+                create_command_job(
+                    &raw.to_string(),
+                    &*store,
+                    &state.identity,
+                    &context,
+                    &TestAllowStorage
+                )
+                .is_ok()
             );
             let raw: serde_json::Value =
                 serde_json::from_str(&get_job("raw-job-a", &*store, None).unwrap().unwrap())

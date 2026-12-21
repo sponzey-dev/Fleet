@@ -1,6 +1,6 @@
 {
   "name": "@sponzey/fleet-linux-arm64",
-  "version": "0.0.20",
+  "version": "0.1.14",
   "description": "Sponzey Fleet Rust binary for Linux arm64",
   "os": [
     "linux"
@@ -14,7 +14,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sponzey-lab/Fleet.git"
+    "url": "git+https://github.com/sponzey-dev/Fleet.git"
   },
   "license": "AGPL-3.0-only"
 }

@@ -31,7 +31,9 @@ fn idle_dispatch_checks_are_field_debug_and_do_not_flood_product_logs() {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            let result = dispatch_pending_assignments(&store, &sessions, None, None, 16).unwrap();
+            let result =
+                dispatch_pending_assignments(&store, &sessions, None, None, 16, &TestAllowStorage)
+                    .unwrap();
             assert_eq!(result.dispatched_count, 0);
             assert_eq!(result.failed_count, 0);
         });

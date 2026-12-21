@@ -2,16 +2,20 @@
 //! flow and requires a protected composite commit; it cannot fall back to trusted writes.
 
 use crate::admin_identity::{AdminMutationPrincipal, AdminOperation, OrderedAdminOperation};
+use crate::storage_admission::NewWorkStorageCheck;
 use crate::*;
 
 /// Extends the narrow execution read view with an atomic authority-aware commit.
 /// Implementations retain the existing catalog binding check and every creation effect.
+/// Current authority/catalog binding precede the no-I/O storage check; check the
+/// retained evidence again before commit and roll back all effects on rejection.
 pub trait AdminCatalogJobRepository: CatalogJobCreationRead {
     fn commit_admin_catalog_job(
         &mut self,
         principal: &AdminMutationPrincipal,
         operation: &dyn AdminOperation,
         creation: CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CatalogRunbookJobCreationOutcome, AdminJobCommitError<Self::Error>>;
 }
 
@@ -21,6 +25,7 @@ struct AuthorizedCatalog<'a, R> {
     repository: &'a mut R,
     principal: &'a AdminMutationPrincipal,
     operation: &'a dyn AdminOperation,
+    storage: &'a dyn NewWorkStorageCheck,
 }
 impl<R: AdminCatalogJobRepository> CatalogJobCreationRead for AuthorizedCatalog<'_, R> {
     type Error = AdminJobCommitError<R::Error>;
@@ -56,8 +61,12 @@ impl<R: AdminCatalogJobRepository> CatalogRunbookJobCreationRepository
         &mut self,
         creation: CatalogRunbookJobCreation<'_>,
     ) -> Result<CatalogRunbookJobCreationOutcome, Self::Error> {
-        self.repository
-            .commit_admin_catalog_job(self.principal, self.operation, creation)
+        self.repository.commit_admin_catalog_job(
+            self.principal,
+            self.operation,
+            creation,
+            self.storage,
+        )
     }
 }
 
@@ -71,6 +80,7 @@ impl CreateAuthorizedCatalogRunbookJob {
         operation: &dyn AdminOperation,
         signer: &mut S,
         mut input: CreateCatalogRunbookJobInput,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CreateRunbookJobOutput, AuthorizedCatalogJobError<R::Error, S::Error>> {
         let operation = OrderedAdminOperation::new(operation);
         operation.checked_now().map_err(|error| {
@@ -82,6 +92,7 @@ impl CreateAuthorizedCatalogRunbookJob {
                 repository,
                 principal,
                 operation: &operation,
+                storage,
             },
             signer,
             input,

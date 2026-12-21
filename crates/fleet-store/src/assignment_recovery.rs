@@ -8,6 +8,7 @@ use fleet_application::assignment_recovery::{
     AssignmentRecoveryCandidate, AssignmentRecoveryCommitOutcome, AssignmentRecoveryRepository,
     MAX_ASSIGNMENT_RECOVERY_BATCH,
 };
+use fleet_application::delivery::ControllerPreparedRemediation;
 use fleet_domain::delivery::InterruptedExecution;
 use fleet_domain::{
     AssignmentStatus, AuditActor, AuditCategory, AuditEvent, AuditTarget, AuditValue, JobId, TaskId,
@@ -77,6 +78,8 @@ impl AssignmentRecoveryRepository for SqliteStore {
                             StoreError::Domain("invalid recovery execution timeout".into())
                         })?;
                     Ok(AssignmentRecoveryCandidate {
+                        remediation: self
+                            .find_remediation_request_by_job_id_record(job_id.as_str())?,
                         job_id,
                         task_id,
                         status,
@@ -93,6 +96,7 @@ impl AssignmentRecoveryRepository for SqliteStore {
         candidate: &AssignmentRecoveryCandidate,
         reason: InterruptedExecution,
         now: SystemTime,
+        remediation: Option<&ControllerPreparedRemediation>,
     ) -> Result<AssignmentRecoveryCommitOutcome, Self::Error> {
         if !matches!(
             candidate.status,
@@ -111,6 +115,11 @@ impl AssignmentRecoveryRepository for SqliteStore {
         let dispatched_at = system_time_to_unix_secs(dispatched_at);
         let reason_code = reason.reason_code();
         let changed = self.run_sqlite_transaction(|| {
+            if remediation.is_none()
+                && self.find_remediation_request_by_job_id_record(candidate.job_id.as_str())?.is_some()
+            {
+                return Ok(AssignmentRecoveryCommitOutcome::NoLongerEligible);
+            }
             let changed = self.connection.execute(
                 "UPDATE task_assignments
                  SET status = 'failed', completed_at = ?6, last_error = ?7
@@ -135,6 +144,20 @@ impl AssignmentRecoveryRepository for SqliteStore {
             )?;
             if changed != 1 {
                 return Ok(AssignmentRecoveryCommitOutcome::NoLongerEligible);
+            }
+            if let Some(prepared) = remediation {
+                let record = &prepared.updated;
+                let changed = self.connection.execute(
+                    "UPDATE remediation_requests SET status=?1,updated_at=?2
+                     WHERE id=?3 AND job_id=?4 AND agent_id=?5 AND status=?6
+                       AND EXISTS (SELECT 1 FROM task_assignments WHERE id=?7 AND job_id=?4 AND agent_id=?5)",
+                    params![record.status, system_time_to_unix_secs(record.updated_at), record.id,
+                        candidate.job_id.as_str(), record.agent_id, prepared.expected_status(), candidate.task_id.as_str()],
+                )?;
+                if changed != 1 {
+                    return Err(StoreError::Domain("remediation recovery transition changed unexpectedly".into()));
+                }
+                self.insert_audit(&prepared.audit)?;
             }
             self.recompute_job_status_from_assignments(candidate.job_id.as_str())?;
             self.insert_audit(&AuditEvent {

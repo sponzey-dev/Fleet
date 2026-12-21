@@ -30,16 +30,21 @@ Run the deterministic assertions first:
 cargo test -p fleet-application catalog_application_tests --lib
 ```
 
-Measure seven already-compiled warm runs without updating this document automatically:
+Use the recorder to measure the same test locally. Keep this report separate from
+the GitHub-hosted release baseline.
 
 ```bash
-for benchmark_run in 1 2 3 4 5 6 7; do
-  /usr/bin/time -p cargo test -q -p fleet-application \
-    one_thousand_document_sync_keeps_ready_and_checksum_reuse_paths_deterministic --lib
-done
+./scripts/catalog_performance_gate.sh record --runner-label local --report dist/catalog-performance/local.json
 ```
 
-## 2026-08-30 Local Observation
+Schema 2 resolves the library test executable from Cargo's locked build output once.
+It starts the harness directly with the exact fixture name for one unmeasured warm-up
+and seven timed runs. Each invocation must report one passing test. The samples include
+harness startup and fixture execution. Cargo startup and compilation are outside the timer.
+Schema 1 included Cargo startup, so the gate rejects those reports. Capture a fresh
+schema 2 baseline on the release runner before verification.
+
+## 2026-08-30 Local Observation (schema 1)
 
 On the current local development machine, the seven end-to-end warm samples were 110ms,
 100ms, 100ms, 100ms, 100ms, 100ms, and 100ms. The median was **100ms**. This observation

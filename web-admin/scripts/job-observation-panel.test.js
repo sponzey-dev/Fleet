@@ -4,6 +4,7 @@ import test from "node:test";
 import * as app from "../app.js";
 import { ApiHttpError } from "../api-client.js";
 import { createJobOutputReader } from "../job-output-reader.js";
+import {deferred,requiredValue} from "./test-support.js";
 
 async function settle() {
   for (let i = 0; i < 24; i += 1) await Promise.resolve();
@@ -12,14 +13,17 @@ async function settle() {
 class FakeClock {
   time = 10000;
   nextId = 1;
-  timers = new Map();
+  /** @type {Map<number,{callback:()=>void,at:number}>} */ timers = new Map();
   now = () => this.time;
+  /** @param {()=>void} callback @param {number} delay */
   setTimeout = (callback, delay) => {
     const id = this.nextId++;
     this.timers.set(id, { at: this.time + delay, callback });
     return id;
   };
+  /** @param {number} id */
   clearTimeout = (id) => this.timers.delete(id);
+  /** @param {number} ms */
   async advance(ms) {
     const end = this.time + ms;
     for (let i = 0; i < 1000; i += 1) {
@@ -38,6 +42,7 @@ class FakeClock {
 }
 
 class ElementDouble extends EventTarget {
+  /** @param {{activeElement:ElementDouble|null}} ownerDocument */
   constructor(ownerDocument) {
     super();
     this.ownerDocument = ownerDocument;
@@ -52,12 +57,14 @@ class ElementDouble extends EventTarget {
   focusCalls = 0;
   writes = 0;
   get textContent() { return this._text; }
+  /** @param {string} value */
   set textContent(value) {
     this._text = value;
     this.writes += 1;
     this.scrollTop = 0;
     this.scrollLeft = 0;
   }
+  /** @param {FocusOptions} [options] */
   focus(options) {
     this.focusCalls += 1;
     this.lastFocusOptions = options;
@@ -66,21 +73,20 @@ class ElementDouble extends EventTarget {
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
-
+/** @param {Partial<import('../job-observer.js').JobReadApi&import('../job-output-reader.js').OutputPageApi>&{getJobArtifact?:(id:string,artifact:string,options:{signal:AbortSignal})=>Promise<unknown>,pageMode?:boolean}} [options] */
 function harness({ getJob = async (id) => ({ id, status: "running", dispatch_state: "running" }), getJobOutput = async () => [], getJobArtifact = async () => null,
   pageMode = false, getJobOutputPage = async () => { throw new Error("page fixture missing"); } } = {}) {
-  const document = { activeElement: null };
-  const elements = Object.fromEntries(["status", "lastUpdated", "pause", "resume", "output", "targets", "artifacts", "history", "nextPage", "outputInfo"]
-    .map((key) => [key, new ElementDouble(document)]));
+  /** @type {{activeElement:ElementDouble|null}} */ const document = { activeElement: null };
+  const elements = {
+    status:new ElementDouble(document),lastUpdated:new ElementDouble(document),pause:new ElementDouble(document),resume:new ElementDouble(document),
+    output:new ElementDouble(document),targets:new ElementDouble(document),artifacts:new ElementDouble(document),history:new ElementDouble(document),
+    nextPage:new ElementDouble(document),outputInfo:new ElementDouble(document),
+    command:new ElementDouble(document),provenance:new ElementDouble(document),
+  };
   const clock = new FakeClock();
-  const reads = [];
+  /** @type {{id:string,signal:AbortSignal}[]} */ const reads = [];
   assert.equal(typeof app.createJobObservationPanel, "function", "app must compose the existing observer into its real result panel");
+  /** @type {import('../job-observer.js').JobReadApi&import('../job-output-reader.js').OutputPageApi&{getJobArtifact:NonNullable<Parameters<typeof app.createJobObservationPanel>[0]['apiClient']['getJobArtifact']>}} */
   const apiClient = {
       getJob: (id, options) => { reads.push({ id, signal: options.signal }); return getJob(id, options); },
       getJobOutput,
@@ -95,9 +101,11 @@ function harness({ getJob = async (id) => ({ id, status: "running", dispatch_sta
   return { panel, elements, clock, reads, document };
 }
 
+/** @param {readonly unknown[]} [items] @param {{cursor?:string,more?:boolean,caught?:boolean,history?:string,status?:string}} [options] */
 function page(items = [], { cursor = "op1.end", more = false, caught = !more, history = "tracked", status = "running" } = {}) {
   return { items, next_after: cursor, has_more: more, caught_up: caught, history, job_status: status };
 }
+/** @param {string} key @param {string} data @param {string} [sequence] @returns {import('../job-output-reader.js').StoredFragment} */
 function fragment(key, data, sequence = String(Number(key) - 1)) {
   return { chunk_key: key, agent_id: "agent-a", stream: "stdout", sequence, offset_bytes: "0",
     total_bytes: String(new TextEncoder().encode(data).length), data, chunk_complete: true };
@@ -113,9 +121,9 @@ test("production page composition renders canonical results and output with no l
   });
   h.panel.select("paged"); await settle();
   assert.match(h.elements.output.textContent, /visible output/);
-  assert.equal(h.panel.getSnapshot().phase, "following");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "following");
   await h.clock.advance(0);
-  assert.equal(h.panel.getSnapshot().phase, "completed");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "completed");
   assert.match(h.elements.targets.innerHTML, /succeeded/); assert.match(h.elements.targets.innerHTML, /exit 7/);
   assert.equal(legacy, 0); assert.equal(h.elements.history.disabled, false);
   h.panel.dispose();
@@ -126,7 +134,7 @@ test("unknown and pruned empty pages never resemble completed-with-no-output cap
     const h = harness({ pageMode: true, getJob: async (id) => ({ id, status: "success" }),
       getJobOutputPage: async () => page([], { history, status: "success" }) });
     h.panel.select("empty"); await settle(); await h.clock.advance(0);
-    assert.equal(h.panel.getSnapshot().phase, "completed");
+    assert.equal(requiredValue(h.panel.getSnapshot()).phase, "completed");
     assert.match(h.elements.output.textContent, /unknown|removed/);
     assert.doesNotMatch(h.elements.output.textContent, /Completed with no output/);
     h.panel.dispose();
@@ -134,7 +142,8 @@ test("unknown and pruned empty pages never resemble completed-with-no-output cap
 });
 
 test("browse history pauses live ownership, reads one page at a time and resumes a fresh live context", async () => {
-  const calls = []; let history = false;
+  /** @type {(string|undefined)[]} */ const calls = [];
+  let history = false;
   const h = harness({ pageMode: true, getJobOutputPage: async (_id, options) => {
     calls.push(options.after);
     if (!history) return page([fragment("1", "live")]);
@@ -143,7 +152,7 @@ test("browse history pauses live ownership, reads one page at a time and resumes
   } });
   h.panel.select("history-job"); await settle();
   history = true; h.elements.history.click(); await settle();
-  assert.equal(h.panel.getSnapshot().phase, "history");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "history");
   assert.match(h.elements.output.textContent, /older history/); assert.equal(h.elements.nextPage.disabled, false);
   assert.equal(h.clock.timers.size, 0);
   const before = calls.length; await h.clock.advance(5000); assert.equal(calls.length, before);
@@ -151,7 +160,7 @@ test("browse history pauses live ownership, reads one page at a time and resumes
   assert.match(h.elements.output.textContent, /next history/); assert.doesNotMatch(h.elements.output.textContent, /older history/);
   assert.equal(h.elements.nextPage.disabled, true); assert.equal(h.document.activeElement, h.elements.resume);
   history = false; h.elements.resume.click(); await settle();
-  assert.equal(h.panel.getSnapshot().phase, "following");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "following");
   assert.equal(calls.at(-1), undefined); assert.match(h.elements.output.textContent, /live/);
   h.panel.dispose();
 });
@@ -178,7 +187,8 @@ test("keyboard focus stays on next page through a pending read when more history
 
 test("history loading is canceled on selection, route, auth and artifact changes", async () => {
   for (const action of ["selection", "route", "auth", "artifact"]) {
-    let loading = false; const wait = deferred(); let signal;
+    let loading = false; const wait = deferred();
+    /** @type {AbortSignal|undefined} */ let signal;
     const h = harness({ pageMode: true,
       getJobOutputPage: async (_id, options) => {
         if (loading) { signal = options.signal; return wait.promise; }
@@ -206,14 +216,14 @@ test("history failures retry finitely, stale cursors stop and explicit reopen di
     reads += 1; throw new ApiHttpError("safe", stale ? 409 : 500);
   } });
   h.panel.select("job"); await settle(); loading = true; h.elements.history.click(); await settle();
-  assert.equal(h.panel.getSnapshot().phase, "error");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "error");
   await h.clock.advance(1000); await h.clock.advance(2000); await h.clock.advance(4000);
   assert.equal(reads, 4); assert.equal(h.clock.timers.size, 0);
   stale = true; h.elements.history.click(); await settle();
-  assert.equal(h.panel.getSnapshot().error.kind, "output_stale"); assert.equal(h.elements.nextPage.disabled, true);
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).error).kind, "output_stale"); assert.equal(h.elements.nextPage.disabled, true);
   assert.match(h.elements.status.textContent, /reopen|Reopen|changed/);
   loading = false; h.elements.history.click(); await settle();
-  assert.equal(h.panel.getSnapshot().phase, "history"); assert.match(h.elements.output.textContent, /live/);
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "history"); assert.match(h.elements.output.textContent, /live/);
   h.panel.dispose();
 });
 
@@ -225,10 +235,10 @@ test("history deadline can retry before an uncooperative previous page promise s
   } });
   h.panel.select("job"); await settle(); history = true; h.elements.history.click(); await settle();
   await h.clock.advance(10000);
-  assert.equal(h.panel.getSnapshot().error.kind, "timeout");
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).error).kind, "timeout");
   try {
     await h.clock.advance(1000);
-    assert.equal(h.panel.getSnapshot().phase, "history"); assert.match(h.elements.output.textContent, /recovered/);
+    assert.equal(requiredValue(h.panel.getSnapshot()).phase, "history"); assert.match(h.elements.output.textContent, /recovered/);
   } finally { wait.resolve(page([fragment("1", "retired")])); await settle(); h.panel.dispose(); }
 });
 
@@ -250,7 +260,7 @@ test("live page updates preserve reading scroll and focus, while trimmed output 
     n += 1; return page([fragment(String(n), "x".repeat(64000))], { cursor: `op1.c${n}`, more: n < 20 });
   } });
   large.panel.select("large"); await settle(); await large.clock.advance(0);
-  assert.equal(n, 20); assert.equal(large.panel.getSnapshot().output.trimmed, true);
+  assert.equal(n, 20); assert.equal(requiredValue(requiredValue(large.panel.getSnapshot()).output).trimmed, true);
   assert.match(large.elements.outputInfo.textContent, /limited|outside this view/);
   assert(new TextEncoder().encode(large.elements.output.textContent).length <= 1024 * 1024);
   large.panel.dispose();
@@ -264,7 +274,7 @@ test("history view errors stop reads rather than being retried as network failur
   h.panel.select("job"); await settle(); reading = true;
   Object.defineProperty(h.elements.output, "textContent", { get: () => "prior", set: () => { throw new TypeError("private DOM detail"); } });
   h.elements.history.click(); await settle();
-  assert.equal(h.panel.getSnapshot().error.kind, "view");
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).error).kind, "view");
   const before = calls; await h.clock.advance(60000);
   assert.equal(calls, before); assert.equal(h.clock.timers.size, 0);
   assert(!JSON.stringify(h.panel.getSnapshot()).includes("private DOM detail"));
@@ -281,7 +291,7 @@ test("the visible panel follows beyond 45 reads through canonical terminal and f
   assert.match(h.elements.status.textContent, /Following/);
   assert.match(h.elements.lastUpdated.textContent, /Last successful update:/);
   await h.clock.advance(1000);
-  assert.equal(h.panel.getSnapshot().phase, "completed");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "completed");
   assert.match(h.elements.output.textContent, /Status: success/);
   assert.match(h.elements.output.textContent, /Completed with no output/);
   assert.equal(h.clock.timers.size, 0);
@@ -315,10 +325,10 @@ test("partial success preserves per-agent results and stops after its final outp
   });
   h.panel.select("mixed");
   await settle();
-  assert.notEqual(h.panel.getSnapshot().phase, "completed", "wait for the final stored output");
+  assert.notEqual(requiredValue(h.panel.getSnapshot()).phase, "completed", "wait for the final stored output");
   output.resolve([{ agent_id: "B", stream: "stderr", sequence: 0, data: "test failure" }]);
   await settle();
-  assert.equal(h.panel.getSnapshot().phase, "completed");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "completed");
   assert.match(h.elements.status.textContent, /Server result: partial_success/);
   assert.match(h.elements.targets.innerHTML, /succeeded/);
   assert.match(h.elements.targets.innerHTML, /failed/);
@@ -356,6 +366,59 @@ for (const stage of ["job", "output"]) {
   }
 }
 
+test("selected command details keep argument boundaries and ignore late details from another Job", async () => {
+  const late = deferred();
+  const h = harness({
+    getJob: (id) => id === "A" ? late.promise : Promise.resolve({
+      id, status: "running",
+      ...(id === "catalog" ? { catalog_provenance: {
+        source_id: "stored-catalog", path: "test.yml", commit: "a".repeat(40), checksum: "b".repeat(64),
+      } } : { command_program: "/usr/bin/printf", catalog_provenance: null }),
+      ...(id === "B" ? { command_args: ["", "a b", "<img src=x>"] } : id === "no-args" ? { command_args: [] } : {}),
+    }),
+  });
+  try {
+    h.panel.select("A");
+    await settle();
+    h.panel.select("B");
+    await settle();
+    assert(h.reads[0].signal.aborted);
+    assert.equal(h.elements.command.hidden, false);
+    const details = h.elements.command.innerHTML;
+    assert.match(details, /<code>\/usr\/bin\/printf<\/code>/);
+    assert.match(details, /<ol><li><code>&quot;&quot;<\/code><\/li><li><code>&quot;a b&quot;<\/code>/);
+    assert.match(details, /&lt;img src=x&gt;/);
+    assert.doesNotMatch(details, /<img/);
+    late.resolve({ id: "A", status: "success", command_program: "stale-program", command_args: ["stale-argument"] });
+    await settle();
+    assert.equal(h.elements.command.innerHTML, details);
+    const argumentCases = /** @type {const} */ ([
+      ["no-args", /No arguments/],
+      ["missing-args", /Arguments unavailable/],
+    ]);
+    for (const [id, pattern] of argumentCases) {
+      h.panel.select(id);
+      assert.equal(h.elements.command.hidden, true);
+      assert.equal(h.elements.command.innerHTML, "");
+      await settle();
+      assert.match(h.elements.command.innerHTML, pattern);
+    }
+    h.panel.select("catalog");
+    await settle();
+    assert.equal(h.elements.command.hidden, true);
+    assert.equal(h.elements.command.innerHTML, "");
+    assert.equal(h.elements.provenance.hidden, false);
+    assert.match(h.elements.provenance.textContent, /Catalog source: stored-catalog/);
+    h.panel.select("B");
+    await settle();
+    h.panel.setContext({ route: "run", authenticated: false });
+    assert.equal(h.elements.command.hidden, true);
+    assert.equal(h.elements.command.innerHTML, "");
+  } finally {
+    h.panel.dispose();
+  }
+});
+
 test("pause/resume controls cancel the read and leave canonical state untouched", async () => {
   const pending = deferred();
   let count = 0;
@@ -371,10 +434,10 @@ test("pause/resume controls cancel the read and leave canonical state untouched"
   h.elements.resume.click();
   await settle();
   assert.equal(count, 2);
-  assert.equal(h.panel.getSnapshot().job.status, "running");
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).job).status, "running");
   pending.resolve({ id: "one", status: "failed" });
   await settle();
-  assert.equal(h.panel.getSnapshot().job.status, "running");
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).job).status, "running");
   h.panel.dispose();
 });
 
@@ -457,7 +520,7 @@ test("logout clears the selection and result; late reads cannot repopulate priva
   h.panel.dispose();
 });
 
-for (const [status, message] of [[401, /authenticate/i], [403, /permission/i], [404, /not found/i]]) {
+for (const [status, message] of /** @type {const} */ ([[401, /authenticate/i], [403, /permission/i], [404, /not found/i]])) {
   test(`HTTP ${status} is visible without empty-success fallback or automatic retries`, async () => {
     const h = harness({ getJob: async () => { throw new ApiHttpError("private response body", status); } });
     h.panel.select("one");
@@ -490,7 +553,7 @@ test("bounded failure keeps the last snapshot/time, exposes retry exhaustion, an
   assert.equal(h.elements.lastUpdated.textContent, updated);
   assert.match(h.elements.status.textContent, /stopped/i);
   assert(!h.elements.status.textContent.includes("private network"));
-  assert.equal(h.panel.getSnapshot().job.status, "running");
+  assert.equal(requiredValue(requiredValue(h.panel.getSnapshot()).job).status, "running");
   fail = false;
   h.elements.resume.click();
   await settle();
@@ -549,10 +612,49 @@ test("unknown execution outcome does not claim that the Agent process failed", (
   }
 });
 
+test("stored output keeps retry guidance scoped to failed Assignments with an unknown outcome", async () => {
+  const agent = "agent-local-agent";
+  const storedOutput = { ...fragment("1", "SMOKE_STARTED\n"), agent_id: agent };
+  const h = harness({
+    pageMode: true,
+    getJob: async (id) => ({
+      id, status: "failed", dispatch_state: "failed",
+      target_agents: [
+        { agent_id: agent, assignment_status: "failed", last_error: "exit_code=-1,reason=execution_outcome_unknown" },
+        { agent_id: "short-reason", assignment_status: "failed", last_error: "execution_outcome_unknown" },
+        { agent_id: "ordinary-failure", assignment_status: "failed", last_error: "exit_code=7" },
+        { agent_id: "canceled", assignment_status: "canceled", last_error: "execution_outcome_unknown" },
+      ],
+    }),
+    getJobOutputPage: async (_id, { after }) => page(after ? [] : [storedOutput], { status: "failed", history: "unknown" }),
+  });
+  h.panel.select("task056-agent-restart-5b3a1b828916");
+  await settle();
+  await h.clock.advance(0);
+  h.elements.history.click();
+  await settle();
+
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "history");
+  assert.equal(h.elements.output.textContent.match(/SMOKE_STARTED/g)?.length, 1);
+  const rows = h.elements.targets.innerHTML.match(/<tr>[^]*?<\/tr>/g) || [];
+  const guidance = /Execution outcome unknown\.[^]*Check for changes on the server before rerunning\./;
+  const interrupted = rows.find(row => row.includes(agent)) || "";
+  assert.match(interrupted, /exit_code=-1,reason=execution_outcome_unknown/);
+  assert.match(interrupted, guidance);
+  assert.match(rows.find(row => row.includes(">short-reason<")) || "", guidance);
+  const ordinary = rows.find(row => row.includes(">ordinary-failure<")) || "";
+  assert.match(ordinary, /exit_code=7/);
+  assert.doesNotMatch(ordinary, guidance);
+  const canceled = rows.find(row => row.includes("<td>canceled</td>")) || "";
+  assert.match(canceled, /execution_outcome_unknown/);
+  assert.doesNotMatch(canceled, guidance);
+  h.panel.dispose();
+});
+
 for (const change of ["new-job", "same-job", "route", "logout", "resume"]) {
   test(`artifact reads are canceled on ${change} and cannot overwrite the selected Job`, async () => {
     const pending = deferred();
-    let signal;
+    /** @type {AbortSignal|undefined} */ let signal;
     const h = harness({ getJobArtifact: (_jobId, _artifactId, options) => {
       signal = options.signal;
       return pending.promise;
@@ -567,7 +669,7 @@ for (const change of ["new-job", "same-job", "route", "logout", "resume"]) {
     else if (change === "resume") h.panel.resume();
     else h.panel.select(change === "new-job" ? "B" : "A");
     await settle();
-    assert(signal.aborted);
+    assert(requiredValue(signal).aborted);
     const text = h.elements.output.textContent;
     pending.resolve({ artifact_id: "stale-artifact", body: "private stale body" });
     await reading;
@@ -592,13 +694,13 @@ test("an artifact read that ignores abort is bounded by a deadline and exposes n
 });
 
 test("artifact preview pauses polling, preserves missing-body semantics, and resume restores Job output", async () => {
-  let body = null;
+  /** @type {unknown} */ let body = null;
   const h = harness({ getJobOutput: async () => [{ data: "canonical command output" }], getJobArtifact: async () => body });
   h.panel.select("A");
   await settle();
   await h.panel.showArtifact("A", "artifact-A");
   assert.match(h.elements.output.textContent, /missing or no longer available/);
-  assert.equal(h.panel.getSnapshot().phase, "paused");
+  assert.equal(requiredValue(h.panel.getSnapshot()).phase, "paused");
   assert.equal(h.clock.timers.size, 0);
   body = { artifact_id: "artifact-A", job_id: "A", content_bytes: [104, 101, 108, 108, 111] };
   await h.panel.showArtifact("A", "artifact-A");
@@ -648,25 +750,31 @@ test("same-route user changes clear selected output and cancel the previous obse
 
 test("direct Job submissions preserve uncertain IDs, cancel on identity change and never replay",async()=>{
   assert.equal(typeof app.createDirectJobSubmission,"function");
-  const pending=deferred(), clock=new FakeClock();let posts=0,signal;
-  const snapshots=[];
-  const owner=app.createDirectJobSubmission({
+  const pending=deferred(), clock=new FakeClock();let posts=0;
+  /** @type {AbortSignal|undefined} */ let signal;
+  /** @type {Readonly<import('../types/admin-view.js').DirectSubmissionView>[]} */ const snapshots=[];
+  /** @type {import('../types/admin-view.js').DirectSubmissionOptions<{job_id:string,program?:string,runbook_document?:string}>} */
+  const options={
     createJob:async(body,options)=>{posts++;signal=options.signal;return pending.promise;},
     getJob:async(id)=>({id,status:"queued"}),clock,onChange:value=>snapshots.push(value),
-  });
+  };
+  const owner=app.createDirectJobSubmission(options);
   owner.setContext({authenticated:true,authGeneration:1});
   const sending=owner.submit({job_id:"uncertain-A",program:"private program",runbook_document:"private body"});
   await settle();
   owner.setContext({authenticated:true,authGeneration:2});
   pending.resolve({job_id:"uncertain-A",status:"queued"});await sending;await settle();
-  assert.equal(signal.aborted,true);
+  assert.equal(requiredValue(signal).aborted,true);
   assert.equal(owner.getSnapshot().phase,"unknown");
   assert.equal(owner.getSnapshot().jobId,"uncertain-A");
   assert.equal(owner.getSnapshot().canSubmit,false);
   await owner.submit({job_id:"unintended-B"});
   assert.equal(posts,1);
-  assert.equal((await owner.check()).id,"uncertain-A","new authority may explicitly read the stored Job");
+  assert.equal(requiredValue((await owner.check())).id,"uncertain-A","new authority may explicitly read the stored Job");
   assert.equal(owner.getSnapshot().phase,"created");
+  owner.setContext({authenticated:false,authGeneration:3});
+  assert.equal(owner.getSnapshot().jobId,"");
+  assert.equal(owner.getSnapshot().phase,"idle");
   assert(!JSON.stringify(snapshots).includes("private"));
   assert.equal(clock.timers.size,0);owner.dispose();
 });
@@ -685,4 +793,20 @@ test("direct Job timeout preserves its ID until a required read proves it missin
   assert.equal(owner.getSnapshot().phase,"missing");
   assert.equal(owner.getSnapshot().canSubmit,true,"only an explicit new submit is enabled after a required404");
   assert.equal(posts,1);assert.equal(clock.timers.size,0);owner.dispose();
+});
+
+test("malformed direct submission metadata remains unknown and cannot trigger an automatic retry",async()=>{
+  for(const metadata of [{target_count:"1"},{approval_request_id:{id:"not-a-string"}}]){
+    const clock=new FakeClock();let posts=0;
+    const owner=app.createDirectJobSubmission({clock,
+      createJob:async()=>{posts++;return {job_id:"metadata-A",status:"queued",...metadata};},
+      getJob:async()=>({id:"metadata-A",status:"queued"})});
+    owner.setContext({authenticated:true,authGeneration:1});
+    assert.equal(await owner.submit({job_id:"metadata-A"}),null);
+    assert.equal(owner.getSnapshot().phase,"unknown");
+    assert.equal(owner.getSnapshot().jobId,"metadata-A");
+    assert.equal(owner.getSnapshot().canSubmit,false);
+    await owner.submit({job_id:"unintended-B"});assert.equal(posts,1);
+    assert.equal(clock.timers.size,0);owner.dispose();
+  }
 });

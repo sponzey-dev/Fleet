@@ -1,33 +1,41 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as app from "../app.js";
+import { requiredValue } from "./test-support.js";
+
+/** @typedef {import('../types/catalog.js').CatalogActionApi} ActionApi */
 
 const commit = "a".repeat(40);
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 class Element extends EventTarget {
   value = ""; textContent = ""; disabled = false; hidden = false; open = false;
-  dataset = {}; buttons = [];
+  /** @type {Record<string,string|undefined>} */ dataset = {};
+  /** @type {Element[]} */ buttons = [];
   focusCalls = 0;
   focus() { this.focusCalls++; }
   querySelectorAll() { return this.buttons; }
   showModal() { this.open = true; }
   close() { this.open = false; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+  /** @param {string} action */
   submit(action) { const event = new Event("submit", { cancelable: true }); Object.defineProperty(event, "submitter", { value: this.buttons.find(button => button.value === action) || { value: action } }); this.dispatchEvent(event); }
 }
 function harness() {
   assert.equal(typeof app.createCatalogActionPanel, "function");
-  const elements = Object.fromEntries(["form", "status", "operation", "check", "stop", "resume", "dialog", "details", "confirm", "cancel"].map(key => [key, new Element()]));
-  elements.fields = Object.fromEntries(["sourceId", "operationId", "url", "reference", "commit"].map(key => [key, new Element()]));
+  const elements = {form:new Element(),status:new Element(),operation:new Element(),check:new Element(),stop:new Element(),resume:new Element(),dialog:new Element(),details:new Element(),confirm:new Element(),cancel:new Element(),
+    fields:{sourceId:new Element(),operationId:new Element(),url:new Element(),reference:new Element(),commit:new Element()}};
   elements.form.buttons = [new Element(), new Element(), new Element()];
   elements.form.buttons.forEach((button, index) => { button.value = ["register", "sync", "activate"][index]; });
-  const calls = [], timers = new Map(); let serial = 0;
+  /** @type {(['sync',...Parameters<ActionApi['startCatalogSync']>]|['read',...Parameters<ActionApi['getCatalogSyncOperation']>]|['activate',...Parameters<ActionApi['activateCatalogRevision']>])[]} */ const calls = [];
+  /** @type {Map<import('../types/ui-clock.js').TimerHandle,()=>void>} */ const timers = new Map(); let serial = 0;
   const panel = app.createCatalogActionPanel({ elements, apiClient: {
-    startCatalogSync: (id, body) => { calls.push(["sync", id, body]); return { id: "canonical-sync", source_id: id, state: "in_progress" }; },
-    getCatalogSyncOperation: (id, operationId) => { calls.push(["read", id, operationId]); return { id: operationId, source_id: id, state: "completed", commit, failure: null }; },
-    activateCatalogRevision: (id, body) => { calls.push(["activate", id, body]); return { id, active_commit: body.commit }; },
+    registerCatalogSource: () => assert.fail("Registration is outside this sync/activation fixture"),
+    startCatalogSync: (id, body, options) => { calls.push(["sync", id, body, options]); return { id: "canonical-sync", source_id: id, state: "in_progress" }; },
+    getCatalogSyncOperation: (id, operationId, options) => { calls.push(["read", id, operationId, options]); return { id: operationId, source_id: id, state: "completed", commit, failure: null }; },
+    activateCatalogRevision: (id, body, options) => { calls.push(["activate", id, body, options]); return { id, active_commit: body.commit }; },
   }, clock: { now: () => 0, setTimeout(fn) { timers.set(++serial, fn); return serial; }, clearTimeout: id => timers.delete(id) } });
   panel.setContext({ route: "runbooks", authenticated: true });
+  /** @param {Partial<import('../types/admin-dom.js').CatalogPanelSelection>} [overrides] */
   const select = (overrides = {}) => panel.setSelection({ selectedSource: { id: "source-a", active_commit: null },
     selectedRevision: { commit, state: "ready" }, selectedDocument: null, selectionStale: false, ...overrides });
   return { panel, elements, calls, timers, select };
@@ -40,7 +48,7 @@ test("the real form follows canonical sync status and offers explicit source/ope
   assert.match(h.elements.operation.textContent, /canonical-sync/);
   assert.match(h.elements.status.textContent, /Sync completed/);
   assert(!h.elements.status.textContent.includes("request completed"));
-  h.elements.check.click(); await settle(); assert.equal(h.calls.at(-1)[2], "requested-sync");
+  h.elements.check.click(); await settle(); assert.equal(requiredValue(h.calls.at(-1))[2], "requested-sync");
   assert.equal(h.timers.size, 0); h.panel.dispose();
 });
 

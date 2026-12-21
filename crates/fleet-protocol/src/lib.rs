@@ -12,8 +12,13 @@ use std::fmt::{Display, Formatter};
 
 pub mod delivery_v2;
 pub mod receipt;
+pub mod storage;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Guard compatibility marker in the existing MetricsSnapshot body namespace.
+/// It declares implementation support, not current capacity or execution authority.
+pub const FLEET_STORAGE_PROFILE: &str = "fleet_storage_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageId(pub String);

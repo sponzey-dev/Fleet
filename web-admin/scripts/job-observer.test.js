@@ -4,6 +4,7 @@ import test from "node:test";
 import { createJobObserver } from "../job-observer.js";
 import { ApiHttpError, createApiClient } from "../api-client.js";
 import { createJobOutputReader } from "../job-output-reader.js";
+import {deferred,record,requiredValue} from "./test-support.js";
 
 async function settle() {
   for (let index = 0; index < 24; index += 1) await Promise.resolve();
@@ -12,14 +13,17 @@ async function settle() {
 class FakeClock {
   time = 10000;
   nextId = 1;
-  timers = new Map();
+  /** @type {Map<number,{callback:()=>void,at:number}>} */ timers = new Map();
   now = () => this.time;
+  /** @param {()=>void} callback @param {number} delay */
   setTimeout = (callback, delay) => {
     const id = this.nextId++;
     this.timers.set(id, { callback, at: this.time + delay });
     return id;
   };
+  /** @param {number} id */
   clearTimeout = (id) => this.timers.delete(id);
+  /** @param {number} milliseconds */
   async advance(milliseconds) {
     const target = this.time + milliseconds;
     for (let count = 0; count < 1000; count += 1) {
@@ -38,9 +42,10 @@ class FakeClock {
   }
 }
 
+/** @param {Partial<import('../job-observer.js').JobReadApi>&{outputReader?:ReturnType<typeof createJobOutputReader>}} [options] */
 function harness({ getJob = async (id) => ({ id, status: "running" }), getJobOutput = async () => [], outputReader } = {}) {
   const clock = new FakeClock();
-  const snapshots = [];
+  /** @type {Readonly<import('../job-observer.js').ObservationSnapshot>[]} */ const snapshots = [];
   const observer = createJobObserver({
     api: { getJob, getJobOutput },
     outputReader,
@@ -51,16 +56,19 @@ function harness({ getJob = async (id) => ({ id, status: "running" }), getJobOut
   return { clock, snapshots, observer };
 }
 
+/** @param {readonly unknown[]} [items] @param {{cursor?:string,more?:boolean,caught?:boolean,status?:string}} [options] */
 function storedPage(items = [], { cursor = "op1.end", more = false, caught = !more, status = "success" } = {}) {
   return { items, next_after: cursor, has_more: more, caught_up: caught, history: "tracked", job_status: status };
 }
+/** @param {number} n @param {string} [text] @returns {import('../job-output-reader.js').StoredFragment} */
 function storedFragment(n, text = String(n)) {
   return { chunk_key: String(n), agent_id: "a", stream: "stdout", sequence: String(n - 1), offset_bytes: "0",
     total_bytes: String(new TextEncoder().encode(text).length), data: text, chunk_complete: true };
 }
 
 test("paged observation yields at four pages, then confirms fresh terminal detail and an open empty read", async () => {
-  const calls = []; const pages = Array.from({ length: 5 }, (_, i) => storedPage([storedFragment(i + 1)], { cursor: `op1.c${i + 1}`, more: i < 4 }));
+  /** @type {[kind:string,cursor?:string][]} */ const calls = [];
+  const pages = Array.from({ length: 5 }, (_, i) => storedPage([storedFragment(i + 1)], { cursor: `op1.c${i + 1}`, more: i < 4 }));
   pages.push(storedPage([], { cursor: "op1.end" }));
   const outputReader = createJobOutputReader({ api: { getJobOutputPage: async (_id, options) => {
     calls.push(["page", options.after]); const result = pages.shift(); assert(result); return result;
@@ -72,11 +80,11 @@ test("paged observation yields at four pages, then confirms fresh terminal detai
   observer.select("job-1"); await settle();
   assert.equal(calls.filter(([kind]) => kind === "page").length, 4);
   assert.equal(observer.getSnapshot().phase, "following");
-  assert.equal(observer.getSnapshot().output.hasMore, true);
+  assert.equal(requiredValue(observer.getSnapshot().output).hasMore, true);
   assert.equal(clock.timers.size, 1);
   await clock.advance(0);
   assert.equal(observer.getSnapshot().phase, "completed");
-  assert.equal(observer.getSnapshot().output.fragments.length, 5);
+  assert.equal(requiredValue(observer.getSnapshot().output).fragments.length, 5);
   assert.deepEqual(calls.map(([kind]) => kind), ["job", "page", "page", "page", "page", "job", "page", "job", "page"]);
   assert.equal(clock.timers.size, 0);
 });
@@ -90,7 +98,7 @@ test("a new terminal prefix during verification is drained before another fresh 
   assert.equal(observer.getSnapshot().phase, "following");
   await clock.advance(0);
   assert.equal(details, 3); assert.equal(observer.getSnapshot().phase, "completed");
-  assert.equal(observer.getSnapshot().output.fragments.map((f) => f.data).join(""), "12");
+  assert.equal(requiredValue(observer.getSnapshot().output).fragments.map((f) => f.data).join(""), "12");
 });
 
 test("terminal detail does not complete while the page snapshot still reports a nonterminal status", async () => {
@@ -104,18 +112,19 @@ test("terminal detail does not complete while the page snapshot still reports a 
 });
 
 test("page failure stays a local typed error with bounded retry and no legacy output read", async () => {
-  for (const [status, kind] of [[409, "output_stale"], [413, "output_limit"], [400, "output_query"]]) {
+  for (const [status, kind] of /** @type {const} */ ([[409, "output_stale"], [413, "output_limit"], [400, "output_query"]])) {
     let legacy = 0;
     const outputReader = createJobOutputReader({ api: { getJobOutputPage: async () => { throw new ApiHttpError("safe", status); } } });
     const { observer, clock } = harness({ outputReader, getJobOutput: async () => { legacy += 1; return []; } });
     observer.select("job-1"); await settle();
-    assert.equal(observer.getSnapshot().phase, "error"); assert.equal(observer.getSnapshot().error.kind, kind);
+    assert.equal(observer.getSnapshot().phase, "error"); assert.equal(requiredValue(observer.getSnapshot().error).kind, kind);
     assert.equal(observer.getSnapshot().job?.status ?? null, null); assert.equal(clock.timers.size, 0); assert.equal(legacy, 0);
   }
 });
 
 test("page cursor and window survive pause but same-ID selection and refresh start a clean context", async () => {
-  const calls = []; let pages = 0;
+  /** @type {(string|undefined)[]} */ const calls = [];
+  let pages = 0;
   const outputReader = createJobOutputReader({ api: { getJobOutputPage: async (_id, options) => {
     calls.push(options.after); pages += 1;
     if (options.after) return storedPage([], { cursor: options.after });
@@ -123,7 +132,7 @@ test("page cursor and window survive pause but same-ID selection and refresh sta
   } } });
   const { observer, clock } = harness({ outputReader });
   observer.select("job-1"); await settle(); observer.pause();
-  assert.equal(observer.getSnapshot().output.fragments.length, 1); assert.equal(clock.timers.size, 0);
+  assert.equal(requiredValue(observer.getSnapshot().output).fragments.length, 1); assert.equal(clock.timers.size, 0);
   observer.resume(); await settle();
   assert.equal(calls[1], "op1.c1");
   observer.select("job-1"); await settle();
@@ -132,7 +141,8 @@ test("page cursor and window survive pause but same-ID selection and refresh sta
 });
 
 test("late page response from a retired selection cannot write into the new read owner", async () => {
-  const pending = deferred(); const signals = [];
+  const pending = deferred();
+  /** @type {AbortSignal[]} */ const signals = [];
   const outputReader = createJobOutputReader({ api: { getJobOutputPage: async (id, { signal }) => {
     signals.push(signal); return id === "A" ? pending.promise : storedPage([storedFragment(1, "B")], { status: "running" });
   } } });
@@ -141,7 +151,7 @@ test("late page response from a retired selection cannot write into the new read
   assert.equal(signals[0].aborted, true);
   const before = observer.getSnapshot();
   pending.resolve(storedPage([storedFragment(1, "stale A")])); await settle();
-  assert.equal(observer.getSnapshot(), before); assert.equal(before.output.fragments[0].data, "B");
+  assert.equal(observer.getSnapshot(), before); assert.equal(requiredValue(before.output).fragments[0].data, "B");
   observer.dispose();
 });
 
@@ -168,19 +178,13 @@ test("page pause and immediate resume release the old read before its API promis
   observer.select("job"); await settle(); observer.pause(); observer.resume(); await settle();
   try {
     assert.equal(observer.getSnapshot().phase, "following");
-    assert.equal(calls, 2); assert.equal(observer.getSnapshot().output.fragments[0].data, "resumed");
+    assert.equal(calls, 2); assert.equal(requiredValue(observer.getSnapshot().output).fragments[0].data, "resumed");
     const before = observer.getSnapshot();
     first.resolve(storedPage([storedFragment(1, "retired")])); await settle();
     assert.equal(observer.getSnapshot(), before);
   } finally { first.resolve(storedPage()); await settle(); observer.dispose(); }
 });
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
 
 test("observes beyond 45 polls and stops only after server terminal plus final output read", async () => {
   let reads = 0;
@@ -207,7 +211,7 @@ test("observes beyond 45 polls and stops only after server terminal plus final o
 test("terminal completion waits for an output read started after the terminal Job read", async () => {
   const jobRead = deferred();
   const outputRead = deferred();
-  const calls = [];
+  /** @type {[string,AbortSignal][]} */ const calls = [];
   const job = { id: "job-1", status: "failed", target_agents: [{ agent_id: "a", last_error: "execution_outcome_unknown" }] };
   const chunks = [{ agent_id: "a", stream: "stderr", data: "fixture output" }];
   const { observer, clock } = harness({
@@ -233,7 +237,7 @@ for (const stage of ["job", "output"]) {
   for (const lateResult of ["success", "failure"]) {
     test(`A→B ignores late A ${stage} ${lateResult} even when the API ignores abort`, async () => {
       const late = deferred();
-      let oldSignal;
+      /** @type {AbortSignal|undefined} */ let oldSignal;
       let oldOutputCalls = 0;
       const { observer, snapshots, clock } = harness({
         getJob: (id, { signal }) => {
@@ -255,7 +259,7 @@ for (const stage of ["job", "output"]) {
       await settle();
       observer.select("B");
       await settle();
-      assert(oldSignal.aborted);
+      assert(requiredValue(oldSignal).aborted);
       const snapshot = observer.getSnapshot();
       const updates = snapshots.length;
       if (lateResult === "success") late.resolve(stage === "job" ? { id: "A", status: "success" } : [{ data: "A output" }]);
@@ -264,7 +268,7 @@ for (const stage of ["job", "output"]) {
       assert.equal(observer.getSnapshot(), snapshot);
       assert.equal(snapshots.length, updates);
       assert.equal(snapshot.jobId, "B");
-      assert.equal(snapshot.chunks[0].data, "B output");
+      assert.equal(record(snapshot.chunks[0]).data, "B output");
       assert.equal(oldOutputCalls, stage === "job" ? 0 : 1);
       observer.dispose();
       assert.equal(clock.timers.size, 0);
@@ -297,7 +301,7 @@ test("same Job reselection invalidates its old generation and reads server state
 
 test("pause aborts an active read immediately; resume uses a new signal without waiting for the old read", async () => {
   const old = deferred();
-  const signals = [];
+  /** @type {AbortSignal[]} */ const signals = [];
   const { observer, clock, snapshots } = harness({
     getJob: (id, { signal }) => {
       signals.push(signal);
@@ -352,7 +356,7 @@ test("pause and disposal clear scheduled work, preserve canonical results and ma
   assert.throws(() => observer.resume(), /disposed/);
 });
 
-for (const [status, kind, retryable] of [[401, "authentication", false], [403, "forbidden", false], [404, "not_found", false], [400, "http", false], [429, "http", true], [500, "http", true], [503, "http", true]]) {
+for (const [status, kind, retryable] of /** @type {const} */ ([[401, "authentication", false], [403, "forbidden", false], [404, "not_found", false], [400, "http", false], [429, "http", true], [500, "http", true], [503, "http", true]])) {
   test(`HTTP ${status} is classified without raw error retention or an unbounded retry`, async () => {
     let calls = 0;
     const { observer, clock } = harness({ getJob: async () => { calls += 1; throw new ApiHttpError("must-not-retain-raw-message", status); } });
@@ -399,13 +403,13 @@ test("network retry uses bounded backoff while retaining the last successful ser
   assert.equal(observer.getSnapshot().lastUpdatedAt, updated);
   assert.equal(observer.getSnapshot().job, job);
   assert.equal(observer.getSnapshot().chunks, chunks);
-  assert.equal(observer.getSnapshot().error.kind, "network");
+  assert.equal(requiredValue(observer.getSnapshot().error).kind, "network");
   assert.equal(JSON.stringify(observer.getSnapshot()).includes("private network detail"), false);
 });
 
 test("a stalled API is bounded by deadline and never starts output after timeout", async () => {
   const stalled = deferred();
-  let signal;
+  /** @type {AbortSignal|undefined} */ let signal;
   let outputs = 0;
   const { observer, clock } = harness({
     getJob: (_id, options) => { signal = options.signal; return stalled.promise; },
@@ -416,8 +420,8 @@ test("a stalled API is bounded by deadline and never starts output after timeout
   assert.equal(clock.timers.size, 1);
   assert.equal(observer.getSnapshot().phase, "loading");
   await clock.advance(1);
-  assert(signal.aborted);
-  assert.equal(observer.getSnapshot().error.kind, "timeout");
+  assert(requiredValue(signal).aborted);
+  assert.equal(requiredValue(observer.getSnapshot().error).kind, "timeout");
   assert.equal(observer.getSnapshot().retryAt, clock.now() + 1000);
   observer.pause();
   const latest = observer.getSnapshot();
@@ -451,7 +455,7 @@ for (const invalid of ["missing", "other-job", "invalid-output"]) {
     observer.select("job-1");
     await settle();
     assert.equal(observer.getSnapshot().phase, "error");
-    assert.equal(observer.getSnapshot().error.kind, "invalid_response");
+    assert.equal(requiredValue(observer.getSnapshot().error).kind, "invalid_response");
     assert.equal(observer.getSnapshot().lastUpdatedAt, null);
     assert.equal(clock.timers.size, 0);
   });
@@ -477,12 +481,12 @@ test("a valid read resets the consecutive failure budget and output does not imp
 
 test("disposal aborts output immediately and ignores its late rejection", async () => {
   const output = deferred();
-  let signal;
+  /** @type {AbortSignal|undefined} */ let signal;
   const { observer, snapshots, clock } = harness({ getJobOutput: (_id, options) => { signal = options.signal; return output.promise; } });
   observer.select("job-1");
   await settle();
   observer.dispose();
-  assert(signal.aborted);
+  assert(requiredValue(signal).aborted);
   assert.equal(clock.timers.size, 0);
   const disposed = observer.getSnapshot();
   const updates = snapshots.length;
@@ -494,15 +498,15 @@ test("disposal aborts output immediately and ignores its late rejection", async 
 
 test("reentrant selection from a view callback cannot restart the retired owner", async () => {
   const clock = new FakeClock();
-  const calls = [];
-  let observer;
+  /** @type {string[]} */ const calls = [];
+  /** @type {ReturnType<typeof createJobObserver>|undefined} */ let observer;
   observer = createJobObserver({
     api: {
       getJob: async (id) => { calls.push(id); return { id, status: "running" }; },
       getJobOutput: async () => [],
     },
     isTerminal: () => false,
-    onChange: (state) => { if (state.jobId === "A" && state.phase === "following") observer.select("B"); },
+    onChange: (state) => { if (state.jobId === "A" && state.phase === "following") requiredValue(observer).select("B"); },
     clock,
   });
   observer.select("A");
@@ -528,8 +532,8 @@ test("view callback failure stops observation without being retried as network f
   });
   observer.select("job-1");
   await settle();
-  assert.equal(observer.getSnapshot().error.kind, "view");
-  assert.equal(observer.getSnapshot().job.status, "running");
+  assert.equal(requiredValue(observer.getSnapshot().error).kind, "view");
+  assert.equal(requiredValue(observer.getSnapshot().job).status, "running");
   assert.equal(JSON.stringify(observer.getSnapshot()).includes("private view failure"), false);
   assert.equal(clock.timers.size, 0);
   await clock.advance(60000);
@@ -556,7 +560,8 @@ test("terminal policy is supplied by the caller and is not inferred from an unfa
 
 test("the real API client shares the owner's signal across Job/output reads and cancellation", async () => {
   const clock = new FakeClock();
-  const requests = [];
+  /** @type {{path:string,signal?:AbortSignal|null}[]} */ const requests = [];
+  /** @type {{promise:Promise<import('../types/api.js').ClientResponse>,resolve(value:import('../types/api.js').ClientResponse):void,reject(reason?:unknown):void}} */
   const pendingOutput = deferred();
   const api = createApiClient({ fetchImpl: (path, options) => {
     requests.push({ path, signal: options.signal });
@@ -570,7 +575,7 @@ test("the real API client shares the owner's signal across Job/output reads and 
   assert.deepEqual(requests.map((item) => item.path), ["/api/jobs/job%2F1", "/api/jobs/job%2F1/output"]);
   assert.equal(requests[0].signal, requests[1].signal);
   observer.dispose();
-  assert(requests[1].signal.aborted);
+  assert(requiredValue(requests[1].signal).aborted);
   pendingOutput.resolve({ ok: true, status: 200, json: async () => [{ data: "late" }] });
   await settle();
   assert.equal(observer.getSnapshot().phase, "disposed");

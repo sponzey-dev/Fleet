@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Sponzey Fleet Controller API",
-    "version": "0.0.20",
+    "version": "0.1.14",
     "summary": "REST API for the Sponzey Fleet controller.",
     "description": "Sponzey Fleet exposes controller APIs for agent enrollment, inventory, job dispatch, snapshots, drift reports, and audit events. HTTP transport is supported only for local or short-lived tests. Use HTTPS for product, production, shared, or long-running environments because HTTP does not provide confidentiality or integrity."
   },
@@ -448,6 +448,13 @@
           },
           "tls_endpoint": {
             "$ref": "#/components/schemas/ControllerTlsEndpointResponse"
+          },
+          "storage_guard_profile": {
+            "type": "string",
+            "enum": [
+              "fleet_storage_v1"
+            ],
+            "description": "Implementation compatibility only. Missing, malformed, duplicate or unsupported metadata denies new Agent execution while existing report and receipt sessions remain available. It is not execution authority or a free-space observation."
           }
         },
         "additionalProperties": false
@@ -1729,8 +1736,13 @@
           },
           "body": {
             "type": "object",
-            "description": "Usage telemetry payload. Metrics should include time-varying values such as CPU usage percent, memory used/available/used percent, disk used/available/used percent, process count, and service failure counts.",
-            "additionalProperties": true
+            "description": "Usage telemetry payload. Metrics should include time-varying values such as CPU usage percent, memory used/available/used percent, disk used/available/used percent, process count, and service failure counts. The latest HTTP response projects only fleet_storage through strict bounded decoding and read-time freshness. Unsupported/missing source metadata is unknown with null profile. Other telemetry and raw stored/paged history remain unchanged. This diagnostic is not current-session compatibility or execution authority.",
+            "additionalProperties": true,
+            "properties": {
+              "fleet_storage": {
+                "$ref": "#/components/schemas/StorageDiagnostic"
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -1851,6 +1863,7 @@
       "LatestDriftReportResponse": {
         "type": "object",
         "required": [
+          "report_id",
           "agent_id",
           "checked_at_ms",
           "agent_system_time_ms",
@@ -1867,6 +1880,10 @@
           "actual"
         ],
         "properties": {
+          "report_id": {
+            "type": "string",
+            "description": "Exact decimal identifier of the stored drift report."
+          },
           "agent_id": {
             "type": "string",
             "example": "agent-web-01"
@@ -1953,6 +1970,7 @@
       "DriftReportItem": {
         "type": "object",
         "required": [
+          "report_id",
           "agent_id",
           "checked_at_ms",
           "agent_system_time_ms",
@@ -1970,6 +1988,10 @@
           "cursor"
         ],
         "properties": {
+          "report_id": {
+            "type": "string",
+            "description": "Exact decimal identifier of the stored drift report."
+          },
           "agent_id": {
             "type": "string",
             "example": "agent-web-01"
@@ -2857,6 +2879,10 @@
           "verification_job_id": {
             "type": "string",
             "description": "Correlated verification drift Job, when scheduled."
+          },
+          "origin_drift_report_id": {
+            "type": "string",
+            "description": "Exact decimal identifier of the original stored drift report, when available."
           },
           "verification_assignment_status": {
             "type": "string",
@@ -4475,6 +4501,679 @@
             "description": "Opaque exclusive position scoped to current user and personal-token metadata purpose."
           }
         }
+      },
+      "StoragePressureErrorResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "reason"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "storage_pressure"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "low_space",
+              "unavailable",
+              "stale",
+              "invalid_time"
+            ]
+          }
+        }
+      },
+      "StorageGrowthDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "reason",
+          "delta_bytes",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "measured",
+              "unknown"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "first_sample",
+                  "series_changed",
+                  "incomplete",
+                  "invalid_time"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delta_bytes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|-?[1-9][0-9]*)$",
+                "maxLength": 21,
+                "description": "Canonical signed decimal byte delta with absolute value at most18446744073709551615."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "elapsed_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "Measured deltas have non-null delta/positive elapsed_ms and null reason. Unknown has null numeric values and a fixed reason. No floating point rate is sent."
+      },
+      "StoragePolicyDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "block_bytes",
+          "warn_bytes",
+          "sample_interval_ms",
+          "display_max_age_ms",
+          "admission_max_age_ms"
+        ],
+        "properties": {
+          "block_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "warn_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "sample_interval_ms": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "display_max_age_ms": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "admission_max_age_ms": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          }
+        }
+      },
+      "StorageVolumeDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "total_bytes",
+          "available_bytes",
+          "observed_at_ms",
+          "state",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^volume-[1-8]$",
+            "description": "Opaque alias valid only within this snapshot, not a mount/device identity."
+          },
+          "total_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "available_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "observed_at_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "warning",
+              "blocked",
+              "unknown",
+              "stale"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low_space",
+                  "unavailable",
+                  "stale",
+                  "invalid_time",
+                  "invalid_observation"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "StorageLocationDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "volume_id",
+          "issue"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "controller_database",
+              "controller_artifacts",
+              "agent_journal",
+              "agent_nonce"
+            ]
+          },
+          "volume_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^volume-[1-8]$",
+                "description": "Opaque alias valid only within this snapshot, not a mount/device identity."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "unavailable",
+                  "permission_denied",
+                  "missing_path",
+                  "unsafe_path",
+                  "unsupported",
+                  "invalid_capacity",
+                  "timed_out",
+                  "budget_exceeded",
+                  "changed_during_probe"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "StorageComponentDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "present",
+          "logical_bytes",
+          "allocated_bytes",
+          "completeness",
+          "entries_observed",
+          "issue",
+          "logical_growth",
+          "allocated_growth"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "controller_database",
+              "controller_wal",
+              "controller_shm",
+              "artifacts",
+              "agent_journal",
+              "agent_rollback_journal",
+              "agent_nonce"
+            ]
+          },
+          "present": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "logical_bytes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allocated_bytes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completeness": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial"
+            ]
+          },
+          "entries_observed": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "unavailable",
+                  "permission_denied",
+                  "missing_path",
+                  "unsafe_path",
+                  "unsupported",
+                  "invalid_capacity",
+                  "timed_out",
+                  "budget_exceeded",
+                  "changed_during_probe"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "logical_growth": {
+            "$ref": "#/components/schemas/StorageGrowthDiagnostic"
+          },
+          "allocated_growth": {
+            "$ref": "#/components/schemas/StorageGrowthDiagnostic"
+          }
+        }
+      },
+      "StorageLogicalJournalDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "observed_at_ms",
+          "used_reports",
+          "used_bytes",
+          "limit_reports",
+          "limit_bytes",
+          "final_reserve_reports",
+          "final_reserve_bytes",
+          "issue"
+        ],
+        "properties": {
+          "observed_at_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used_reports": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used_bytes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit_reports": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "limit_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "final_reserve_reports": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "final_reserve_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "maxLength": 20,
+            "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "unavailable",
+                  "permission_denied",
+                  "missing_path",
+                  "unsafe_path",
+                  "unsupported",
+                  "invalid_capacity",
+                  "timed_out",
+                  "budget_exceeded",
+                  "changed_during_probe"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "StorageDiagnostic": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profile",
+          "scope",
+          "sequence",
+          "state",
+          "reason",
+          "completeness",
+          "capacity_observed_at_ms",
+          "usage_observed_at_ms",
+          "capacity_elapsed_ms",
+          "usage_elapsed_ms",
+          "usage_freshness",
+          "policy",
+          "volumes",
+          "locations",
+          "components",
+          "logical_journal"
+        ],
+        "properties": {
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "fleet_storage_v1",
+              null
+            ],
+            "description": "Agent producer declares fleet_storage_v1. Latest HTTP diagnostics use null for missing, invalid or unsupported source metadata; this read projection cannot establish current-session guard support."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "agent"
+            ]
+          },
+          "sequence": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "warning",
+              "blocked",
+              "unknown",
+              "stale"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low_space",
+                  "unavailable",
+                  "stale",
+                  "invalid_time",
+                  "invalid_observation",
+                  "unsupported"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completeness": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial"
+            ]
+          },
+          "capacity_observed_at_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage_observed_at_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capacity_elapsed_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage_elapsed_ms": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$",
+                "maxLength": 20,
+                "description": "Canonical decimal integer in [0,18446744073709551615]; clients validate the bound without floating point."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage_freshness": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "stale",
+              "unknown",
+              "invalid_time"
+            ]
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoragePolicyDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "volumes": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/StorageVolumeDiagnostic"
+            }
+          },
+          "locations": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "$ref": "#/components/schemas/StorageLocationDiagnostic"
+            }
+          },
+          "components": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/StorageComponentDiagnostic"
+            }
+          },
+          "logical_journal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageLogicalJournalDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "Read-only cached diagnostics; no refresh/probe, disk reservation or execution authority. Capacity state and usage quality/freshness are independent. Unknown numbers are null, never fabricated zero. No raw path/mount/device/series IDs. Agent metrics uses this layout inside fleet_storage; current authenticated session profile alone declares guard implementation compatibility."
+      },
+      "StorageStatusResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/StorageDiagnostic"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "const": "controller"
+              },
+              "profile": {
+                "const": "fleet_storage_v1"
+              }
+            }
+          }
+        ]
       }
     },
     "responses": {
@@ -4542,6 +5241,16 @@
       },
       "Conflict": {
         "description": "The request conflicts with an existing record or state.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "InternalServerError": {
+        "description": "The Controller could not complete the operation. Diagnostics exclude private storage details.",
         "content": {
           "application/json": {
             "schema": {
@@ -5920,12 +6629,21 @@
                   ]
                 }
               }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
             }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           }
-        }
+        },
+        "description": " Latest storage diagnostics age on read and never upgrade an Agent-reported unknown/stale/blocked restriction; success and authentication responses use no-store. The raw stored snapshot and paged history are preserved."
       }
     },
     "/api/agents/{agent_id}/metrics": {
@@ -7334,8 +8052,37 @@
             "description": "Duplicate Job ID; no additional creation effects."
           },
           "503": {
-            "$ref": "#/components/responses/Unauthorized",
-            "description": "Authority deadline or identity persistence unavailable; no creation committed."
+            "description": "Authority/identity persistence unavailable, or new Command creation rejected by local storage protection; no creation effects commit. Storage observations are checked after current authority and again before commit.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Storage-pressure rejections use no-store."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StoragePressureErrorResponse"
+                    }
+                  ]
+                },
+                "examples": {
+                  "storageLow": {
+                    "value": {
+                      "error": "storage_pressure",
+                      "reason": "low_space"
+                    }
+                  }
+                }
+              }
+            }
           },
           "500": {
             "$ref": "#/components/responses/Unauthorized",
@@ -7411,8 +8158,37 @@
             "description": "Signing or business persistence unavailable; all creation effects rolled back."
           },
           "503": {
-            "$ref": "#/components/responses/Unauthorized",
-            "description": "Authority deadline or identity persistence unavailable; no creation committed."
+            "description": "Authority/identity persistence unavailable, or new Runbook creation rejected by local storage protection; no creation effects commit. Storage observations are checked after current authority and again before commit.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Storage-pressure rejections use no-store."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StoragePressureErrorResponse"
+                    }
+                  ]
+                },
+                "examples": {
+                  "storageLow": {
+                    "value": {
+                      "error": "storage_pressure",
+                      "reason": "low_space"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -7483,8 +8259,37 @@
             "description": "Signing or business persistence unavailable; all creation effects rolled back."
           },
           "503": {
-            "$ref": "#/components/responses/Unauthorized",
-            "description": "Authority deadline or identity persistence unavailable; no creation committed."
+            "description": "Authority/identity persistence unavailable, or new DriftCheck creation rejected by local storage protection; no creation effects commit. Storage observations are checked after current authority and again before commit.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Storage-pressure rejections use no-store."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StoragePressureErrorResponse"
+                    }
+                  ]
+                },
+                "examples": {
+                  "storageLow": {
+                    "value": {
+                      "error": "storage_pressure",
+                      "reason": "low_space"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -7986,7 +8791,37 @@
             "description": "Current authority or remediation/approval state changed before commit; no partial effects"
           },
           "503": {
-            "description": "Authentication or atomic persistence unavailable; no partial effects"
+            "description": "New remediation Runbook Job rejected by storage protection after current authority and exact prior-state checks, or authority/persistence unavailable. Approval-only requests remain outside this new-work guard; any coupled Job/decision effects roll back.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Storage-pressure rejections use no-store."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StoragePressureErrorResponse"
+                    }
+                  ]
+                },
+                "examples": {
+                  "storageLow": {
+                    "value": {
+                      "error": "storage_pressure",
+                      "reason": "low_space"
+                    }
+                  }
+                }
+              }
+            }
           },
           "500": {
             "description": "Signing unavailable; no partial effects"
@@ -8104,7 +8939,7 @@
           "Remediations"
         ],
         "summary": "Deprecated manual remediation verification.",
-        "description": "Deprecated compatibility endpoint. It always returns 409 and cannot resolve remediation; persisted successful verification results and fresh correlated evidence are authoritative.",
+        "description": "Deprecated compatibility endpoint. It always returns 409 and cannot resolve remediation; persisted successful execution and verification assignments plus compliant evidence correlated to the exact verification Job and Task are authoritative.",
         "deprecated": true,
         "security": [
           {
@@ -8627,8 +9462,37 @@
             "description": "Classified catalog_job_creation_unavailable; no internal error or body detail. Reconcile by the same Job ID before any explicit retry."
           },
           "503": {
-            "$ref": "#/components/responses/Unauthorized",
-            "description": "Authority deadline or identity persistence unavailable; no catalog Job committed."
+            "description": "Authority/identity persistence unavailable, or new catalog Runbook creation rejected by local storage protection; no creation effects commit. Storage observations are checked after current authority and again before commit. Current canonical catalog binding is checked before storage protection.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Storage-pressure rejections use no-store."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StoragePressureErrorResponse"
+                    }
+                  ]
+                },
+                "examples": {
+                  "storageLow": {
+                    "value": {
+                      "error": "storage_pressure",
+                      "reason": "low_space"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -11414,6 +12278,73 @@
                 "schema": {
                   "type": "string",
                   "const": "no-store"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/storage": {
+      "get": {
+        "summary": "Read cached Controller storage diagnostics",
+        "operationId": "getStorageStatus",
+        "tags": [
+          "Storage"
+        ],
+        "description": "Requires existing AgentRead (owner/admin/operator/viewer). Reads immutable bootstrap policy and bounded monitor cache without filesystem probes or configuration changes. No-store applies to success and errors. Missing observation returns200 unknown with null values; authentication failure remains an error. Query parameters cannot select storage paths.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "humanSession": []
+          },
+          {
+            "labSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached Controller diagnostic, including explicit unknown/partial/stale state.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or ambiguous authentication input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "description": "Authentication or storage-status service unavailable; no configuration/state effects.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

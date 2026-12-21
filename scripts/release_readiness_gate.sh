@@ -91,12 +91,13 @@ elif [ "$VERIFY_MANUAL_REBOOT" -eq 1 ]; then
   require_linux_root
 fi
 
+# Fail before build/runtime gates when Admin compiler or API surface checking fails.
+run npm run typecheck --workspace web-admin
 run cargo fmt --all --check
 run cargo test --workspace
 run cargo clippy --workspace --all-targets -- -D warnings
 run npm test --workspace @sponzey/fleet
 run npm test --workspace web-admin
-run npm run typecheck --workspace web-admin
 run ./scripts/npm_local_pack_smoke.sh
 run ./scripts/npm_platform_local_install_smoke.sh
 run ./scripts/npm_demo_smoke.sh

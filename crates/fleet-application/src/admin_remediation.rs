@@ -6,6 +6,7 @@ use crate::admin_identity::{
     AdminAccessError, AdminMutationPrincipal, AdminOperation, AuthorizeAdminWrite,
     OrderedAdminOperation,
 };
+use crate::storage_admission::{NewWorkStorageCheck, StorageAdmissionError};
 use crate::*;
 use std::convert::Infallible;
 
@@ -26,6 +27,7 @@ pub struct PreparedRemediationExecution<'a> {
     job: &'a Job,
     task: &'a RunbookExecutionTask,
     assignments: &'a [TaskEnvelope],
+    storage: &'a dyn NewWorkStorageCheck,
 }
 impl PreparedRemediationExecution<'_> {
     pub fn job(&self) -> &Job {
@@ -70,6 +72,7 @@ impl PreparedAdminRemediation<'_> {
 #[derive(Debug)]
 pub enum AdminRemediationError<S = Infallible> {
     Access(AdminAccessError),
+    Storage(StorageAdmissionError),
     Invalid(String),
     Sign(S),
 }
@@ -78,10 +81,21 @@ impl<S> From<AdminAccessError> for AdminRemediationError<S> {
         Self::Access(error)
     }
 }
+
+impl<S> From<AdminApprovalError> for AdminRemediationError<S> {
+    fn from(error: AdminApprovalError) -> Self {
+        match error {
+            AdminApprovalError::Access(error) => Self::Access(error),
+            AdminApprovalError::Storage(error) => Self::Storage(error),
+            AdminApprovalError::Domain(_) => Self::Access(AdminAccessError::Unavailable),
+        }
+    }
+}
 impl<S> Display for AdminRemediationError<S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Access(_) => "remediation authority or persistence rejected",
+            Self::Storage(_) => "new remediation Job rejected by storage protection",
             Self::Invalid(_) => "remediation transition rejected",
             Self::Sign(_) => "remediation signing failed",
         })
@@ -94,54 +108,61 @@ fn commit<R: AdminApprovalRepository>(
     principal: &AdminMutationPrincipal,
     operation: &dyn AdminOperation,
     creation: &PreparedAdminRemediation<'_>,
-) -> Result<(), AdminAccessError> {
+) -> Result<(), AdminApprovalError> {
     let operation = ApprovalDeadline::new(operation, creation.approval.expires_at);
-    repository
-        .approval_transaction(|transaction| {
-            let actor = AuthorizeAdminWrite::execute(
-                transaction,
-                principal,
-                &operation,
-                fleet_domain::AdminPermission::JobApprove,
-            )?;
-            let identity_matches = if creation.execution.is_some() {
-                creation.approval.approver.as_deref() == Some(actor.as_str())
-            } else {
-                creation.approval.requester == actor.as_str()
-            };
-            if !identity_matches
-                || creation
-                    .audits
-                    .iter()
-                    .any(|event| event.actor.as_str() != actor.as_str())
-            {
-                return Err(AdminAccessError::Unauthorized.into());
-            }
-            if transaction
-                .remediation_for_action(&creation.before.id)?
-                .as_ref()
-                != Some(creation.before)
-            {
-                return Err(AdminAccessError::Conflict.into());
-            }
-            let current_approval =
-                transaction.approval_for_remediation_action(&creation.approval.id)?;
-            if current_approval.as_ref() != creation.approval_before {
-                return Err(AdminAccessError::Conflict.into());
-            }
-            transaction.save_remediation_action(creation)?;
-            AuthorizeAdminWrite::execute(
-                transaction,
-                principal,
-                &operation,
-                fleet_domain::AdminPermission::JobApprove,
-            )?;
-            Ok(())
-        })
-        .map_err(|error| match error {
-            AdminApprovalError::Access(error) => error,
-            AdminApprovalError::Domain(_) => AdminAccessError::Unavailable,
-        })
+    repository.approval_transaction(|transaction| {
+        let actor = AuthorizeAdminWrite::execute(
+            transaction,
+            principal,
+            &operation,
+            fleet_domain::AdminPermission::JobApprove,
+        )?;
+        let identity_matches = if creation.execution.is_some() {
+            creation.approval.approver.as_deref() == Some(actor.as_str())
+        } else {
+            creation.approval.requester == actor.as_str()
+        };
+        if !identity_matches
+            || creation
+                .audits
+                .iter()
+                .any(|event| event.actor.as_str() != actor.as_str())
+        {
+            return Err(AdminAccessError::Unauthorized.into());
+        }
+        if transaction
+            .remediation_for_action(&creation.before.id)?
+            .as_ref()
+            != Some(creation.before)
+        {
+            return Err(AdminAccessError::Conflict.into());
+        }
+        let current_approval =
+            transaction.approval_for_remediation_action(&creation.approval.id)?;
+        if current_approval.as_ref() != creation.approval_before {
+            return Err(AdminAccessError::Conflict.into());
+        }
+        if let Some(execution) = creation.execution {
+            execution
+                .storage
+                .check_new_work()
+                .map_err(AdminApprovalError::Storage)?;
+        }
+        transaction.save_remediation_action(creation)?;
+        AuthorizeAdminWrite::execute(
+            transaction,
+            principal,
+            &operation,
+            fleet_domain::AdminPermission::JobApprove,
+        )?;
+        if let Some(execution) = creation.execution {
+            execution
+                .storage
+                .check_new_work()
+                .map_err(AdminApprovalError::Storage)?;
+        }
+        Ok(())
+    })
 }
 
 pub struct RequestAdminRemediationApproval;
@@ -229,6 +250,7 @@ impl ApproveAdminRemediationJob {
         operation: &dyn AdminOperation,
         signer: &mut S,
         mut input: ApproveRemediationRunbookJobInput,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<ApproveRemediationRunbookJobOutput, AdminRemediationError<S::Error>> {
         let operation = OrderedAdminOperation::new(operation);
         operation.checked_now()?;
@@ -355,6 +377,7 @@ impl ApproveAdminRemediationJob {
                     job: &signed.job,
                     task: &signed.task,
                     assignments: &signed.envelopes,
+                    storage,
                 }),
                 audits: &audits,
             },

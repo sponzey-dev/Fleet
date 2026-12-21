@@ -1,6 +1,6 @@
 {
   "name": "@sponzey/fleet",
-  "version": "0.0.20",
+  "version": "0.1.14",
   "description": "Sponzey Fleet Rust binary distribution wrapper",
   "bin": {
     "fleet": "bin/fleet"
@@ -10,10 +10,10 @@
     "test": "node ./scripts/check-bin.js && node ./scripts/check-version.js && node ./scripts/check-platform-packages.js && node ./scripts/check-release-workflow.js"
   },
   "optionalDependencies": {
-    "@sponzey/fleet-darwin-arm64": "0.0.20",
-    "@sponzey/fleet-darwin-x64": "0.0.20",
-    "@sponzey/fleet-linux-arm64": "0.0.20",
-    "@sponzey/fleet-linux-x64": "0.0.20"
+    "@sponzey/fleet-darwin-arm64": "0.1.14",
+    "@sponzey/fleet-darwin-x64": "0.1.14",
+    "@sponzey/fleet-linux-arm64": "0.1.14",
+    "@sponzey/fleet-linux-x64": "0.1.14"
   },
   "files": [
     "bin",
@@ -22,7 +22,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sponzey-lab/Fleet.git"
+    "url": "git+https://github.com/sponzey-dev/Fleet.git"
   },
   "license": "AGPL-3.0-only"
 }

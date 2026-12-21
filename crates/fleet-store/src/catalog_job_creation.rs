@@ -2,6 +2,7 @@
 
 use crate::*;
 use fleet_application::catalog_execution::CatalogRunbookJobQueryRepository;
+use fleet_application::storage_admission::NewWorkStorageCheck;
 use fleet_application::{
     CatalogJobSelectorSnapshot, CatalogRunbookJobCreation, CatalogRunbookJobCreationOutcome,
     CatalogRunbookJobCreationRepository,
@@ -122,11 +123,18 @@ impl SqliteStore {
         creation: &CatalogRunbookJobCreation<'_>,
         settings: &CatalogStorageSettings,
     ) -> Result<CatalogRunbookJobCreationOutcome, StoreError> {
+        if let Some(outcome) = self.catalog_creation_conflict(creation)? {
+            return Ok(outcome);
+        }
+        self.persist_catalog_effects(creation, settings)
+    }
+
+    fn catalog_creation_conflict(
+        &self,
+        creation: &CatalogRunbookJobCreation<'_>,
+    ) -> Result<Option<CatalogRunbookJobCreationOutcome>, StoreError> {
         let job = creation.job();
         let provenance = creation.provenance();
-        let selector_kind = settings.selector_kind;
-        let selector_source = settings.selector_source.as_str();
-        let timeout_ms = settings.timeout_ms;
         let exists = self
             .connection
             .query_row(
@@ -137,7 +145,7 @@ impl SqliteStore {
             .optional()?
             .is_some();
         if exists {
-            return Ok(CatalogRunbookJobCreationOutcome::DuplicateJob);
+            return Ok(Some(CatalogRunbookJobCreationOutcome::DuplicateJob));
         }
         let current = self
             .connection
@@ -159,8 +167,21 @@ impl SqliteStore {
             .optional()?
             .is_some();
         if !current {
-            return Ok(CatalogRunbookJobCreationOutcome::SelectionChanged);
+            return Ok(Some(CatalogRunbookJobCreationOutcome::SelectionChanged));
         }
+        Ok(None)
+    }
+
+    fn persist_catalog_effects(
+        &self,
+        creation: &CatalogRunbookJobCreation<'_>,
+        settings: &CatalogStorageSettings,
+    ) -> Result<CatalogRunbookJobCreationOutcome, StoreError> {
+        let job = creation.job();
+        let provenance = creation.provenance();
+        let selector_kind = settings.selector_kind;
+        let selector_source = settings.selector_source.as_str();
+        let timeout_ms = settings.timeout_ms;
         self.connection.execute(
             "INSERT INTO jobs (id,status,risk,approval_requirement,timeout_ms,runbook_document,
                     strategy_concurrency,strategy_max_failures,selector_kind,selector_source)
@@ -200,6 +221,7 @@ impl SqliteStore {
         principal: &fleet_application::admin_identity::AdminMutationPrincipal,
         operation: &dyn fleet_application::admin_identity::AdminOperation,
         creation: CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CatalogRunbookJobCreationOutcome, fleet_application::AdminJobCommitError<StoreError>>
     {
         use fleet_application::AdminJobCommitError as Error;
@@ -212,13 +234,21 @@ impl SqliteStore {
         creation
             .authorize(self, principal, operation)
             .map_err(Error::Authorization)?;
+        if let Some(outcome) = self
+            .catalog_creation_conflict(&creation)
+            .map_err(Error::Repository)?
+        {
+            return Ok(outcome);
+        }
+        storage.check_new_work().map_err(Error::Storage)?;
         let outcome = self
-            .persist_catalog_creation(&creation, &settings)
+            .persist_catalog_effects(&creation, &settings)
             .map_err(Error::Repository)?;
         if outcome == CatalogRunbookJobCreationOutcome::Saved {
             creation
                 .authorize(self, principal, operation)
                 .map_err(Error::Authorization)?;
+            storage.check_new_work().map_err(Error::Storage)?;
             transaction
                 .commit()
                 .map_err(|error| Error::Repository(error.into()))?;
@@ -241,9 +271,10 @@ impl fleet_application::AdminCatalogJobRepository for SqliteStore {
         principal: &fleet_application::admin_identity::AdminMutationPrincipal,
         operation: &dyn fleet_application::admin_identity::AdminOperation,
         creation: CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CatalogRunbookJobCreationOutcome, fleet_application::AdminJobCommitError<StoreError>>
     {
-        self.commit_admin_catalog_job_record(principal, operation, creation)
+        self.commit_admin_catalog_job_record(principal, operation, creation, storage)
     }
 }
 
@@ -253,17 +284,24 @@ fn postgres_persist_catalog_creation(
     creation: &CatalogRunbookJobCreation<'_>,
     settings: &CatalogStorageSettings,
 ) -> Result<CatalogRunbookJobCreationOutcome, StoreError> {
+    if let Some(outcome) = postgres_catalog_creation_conflict(transaction, creation)? {
+        return Ok(outcome);
+    }
+    postgres_persist_catalog_effects(transaction, creation, settings)
+}
+#[cfg(feature = "postgres")]
+fn postgres_catalog_creation_conflict(
+    transaction: &mut ::postgres::Transaction<'_>,
+    creation: &CatalogRunbookJobCreation<'_>,
+) -> Result<Option<CatalogRunbookJobCreationOutcome>, StoreError> {
     let job = creation.job();
     let provenance = creation.provenance();
-    let selector_kind = settings.selector_kind;
-    let selector_source = settings.selector_source.as_str();
-    let timeout_ms = settings.timeout_ms;
     if transaction
         .query_opt("SELECT 1 FROM jobs WHERE id=$1", &[&job.id().as_str()])
         .map_err(|_| postgres_error("postgres catalog duplicate check failed"))?
         .is_some()
     {
-        return Ok(CatalogRunbookJobCreationOutcome::DuplicateJob);
+        return Ok(Some(CatalogRunbookJobCreationOutcome::DuplicateJob));
     }
     // Locks keep the checked source pointer and immutable document binding
     // stable until this transaction commits; no selector is resolved here.
@@ -285,8 +323,21 @@ fn postgres_persist_catalog_creation(
         )
         .map_err(|_| postgres_error("postgres catalog binding check failed"))?;
     if current.is_none() {
-        return Ok(CatalogRunbookJobCreationOutcome::SelectionChanged);
+        return Ok(Some(CatalogRunbookJobCreationOutcome::SelectionChanged));
     }
+    Ok(None)
+}
+#[cfg(feature = "postgres")]
+fn postgres_persist_catalog_effects(
+    transaction: &mut ::postgres::Transaction<'_>,
+    creation: &CatalogRunbookJobCreation<'_>,
+    settings: &CatalogStorageSettings,
+) -> Result<CatalogRunbookJobCreationOutcome, StoreError> {
+    let job = creation.job();
+    let provenance = creation.provenance();
+    let selector_kind = settings.selector_kind;
+    let selector_source = settings.selector_source.as_str();
+    let timeout_ms = settings.timeout_ms;
     let inserted = transaction
         .execute(
             "INSERT INTO jobs (id,status,risk,approval_requirement,timeout_ms,runbook_document,
@@ -363,6 +414,7 @@ impl PostgresStore {
         principal: &fleet_application::admin_identity::AdminMutationPrincipal,
         operation: &dyn fleet_application::admin_identity::AdminOperation,
         creation: CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CatalogRunbookJobCreationOutcome, fleet_application::AdminJobCommitError<StoreError>>
     {
         use fleet_application::AdminJobCommitError as Error;
@@ -378,7 +430,14 @@ impl PostgresStore {
         creation
             .authorize(&adapter, principal, operation)
             .map_err(Error::Authorization)?;
-        let outcome = postgres_persist_catalog_creation(
+        if let Some(outcome) =
+            postgres_catalog_creation_conflict(&mut adapter.transaction.borrow_mut(), &creation)
+                .map_err(Error::Repository)?
+        {
+            return Ok(outcome);
+        }
+        storage.check_new_work().map_err(Error::Storage)?;
+        let outcome = postgres_persist_catalog_effects(
             &mut adapter.transaction.borrow_mut(),
             &creation,
             &settings,
@@ -388,6 +447,7 @@ impl PostgresStore {
             creation
                 .authorize(&adapter, principal, operation)
                 .map_err(Error::Authorization)?;
+            storage.check_new_work().map_err(Error::Storage)?;
             adapter.transaction.into_inner().commit().map_err(|_| {
                 Error::Repository(postgres_error("postgres catalog authority commit failed"))
             })?;
@@ -402,14 +462,24 @@ impl fleet_application::AdminCatalogJobRepository for PostgresStore {
         principal: &fleet_application::admin_identity::AdminMutationPrincipal,
         operation: &dyn fleet_application::admin_identity::AdminOperation,
         creation: CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CatalogRunbookJobCreationOutcome, fleet_application::AdminJobCommitError<StoreError>>
     {
-        self.commit_admin_catalog_job_record(principal, operation, creation)
+        self.commit_admin_catalog_job_record(principal, operation, creation, storage)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    struct TestAllowStorage;
+    impl fleet_application::storage_admission::NewWorkStorageCheck for TestAllowStorage {
+        fn check_new_work(
+            &self,
+        ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError> {
+            Ok(())
+        }
+    }
+
     use crate::*;
     use fleet_application::catalog_execution::CatalogRunbookJobQueryRepository;
     use fleet_application::{
@@ -500,6 +570,7 @@ pub(crate) mod tests {
             &Clock,
             &mut Signer,
             input(),
+            &TestAllowStorage,
         )
         .unwrap();
         store
@@ -516,6 +587,7 @@ pub(crate) mod tests {
             &Clock,
             &mut Signer,
             stale,
+            &TestAllowStorage,
         );
         assert!(matches!(
             denied,

@@ -5,10 +5,15 @@
   "type": "module",
   "scripts": {
     "build": "node ./scripts/build.js",
-    "test": "node ./scripts/test.js && node --test ./scripts/api-client.test.js ./scripts/job-observer.test.js ./scripts/job-output-reader.test.js ./scripts/job-observation-panel.test.js ./scripts/catalog-explorer.test.js ./scripts/catalog-panel.test.js ./scripts/catalog-actions.test.js ./scripts/catalog-action-panel.test.js ./scripts/catalog-job.test.js ./scripts/catalog-job-panel.test.js ./scripts/admin-accounts.test.js ./scripts/admin-accounts-ui.test.js",
-    "typecheck": "node ./scripts/typecheck.js"
+    "test": "node ./scripts/test.js && node --test ./scripts/api-client.test.js ./scripts/storage-view.test.js ./scripts/storage-reader.test.js ./scripts/job-observer.test.js ./scripts/job-output-reader.test.js ./scripts/job-observation-panel.test.js ./scripts/catalog-explorer.test.js ./scripts/catalog-panel.test.js ./scripts/catalog-actions.test.js ./scripts/catalog-action-panel.test.js ./scripts/catalog-job.test.js ./scripts/catalog-job-panel.test.js ./scripts/admin-accounts.test.js ./scripts/admin-accounts-ui.test.js ./scripts/typecheck-config.test.js ./scripts/tool-input.test.js ./scripts/compiler-gate.test.js ./scripts/workflow-contract.test.js ./scripts/admin-assets.test.js",
+    "typecheck": "npm run typecheck:compiler && npm run typecheck:api",
+    "typecheck:compiler": "node ./scripts/check-types.js",
+    "typecheck:api": "node ./scripts/typecheck.js"
   },
   "devDependencies": {
-    "jsdom": "30.1.3"
+    "@types/jsdom": "30.0.0",
+    "@types/node": "24.19.2",
+    "jsdom": "30.1.3",
+    "typescript": "5.9.3"
   }
 }

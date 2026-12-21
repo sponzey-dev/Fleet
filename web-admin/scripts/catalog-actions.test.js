@@ -1,18 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { deferred, requiredValue } from "./test-support.js";
+
+/** @typedef {import('../types/catalog.js').CatalogActionApi} ActionApi */
+/** @typedef {['start',...Parameters<ActionApi['startCatalogSync']>]|['read',...Parameters<ActionApi['getCatalogSyncOperation']>]|['activate',...Parameters<ActionApi['activateCatalogRevision']>]|['register',...Parameters<ActionApi['registerCatalogSource']>]} ActionCall */
 
 const commit = "a".repeat(40);
 const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
-function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+/** @param {string} [state] @param {Record<string,unknown>} [extra] */
 const operation = (state = "in_progress", extra = {}) => ({ id: "canonical-sync", source_id: "source-a", state,
   commit: state === "completed" ? commit : null, failure: state === "failed" ? "fetch_failed" : null, ...extra });
+/** @param {import('../types/catalog.js').ActivationSelectionInput|null} [selection] */
 const context = (selection = null) => ({ route: "runbooks", authenticated: true, selection });
-const selection = () => ({ sourceId: "source-a", commit, state: "ready", stale: false, activeCommit: "b".repeat(40) });
+const selection = () => ({ sourceId: "source-a", commit, state: "ready", stale: false, activeCommit: "b".repeat(40), documentPath:null });
 
+/** @param {{start?:ActionApi['startCatalogSync'],read?:ActionApi['getCatalogSyncOperation'],activate?:ActionApi['activateCatalogRevision']}} [overrides] */
 async function harness(overrides = {}) {
   const { createCatalogActions } = await import("../catalog-actions.js");
-  let now = 0, serial = 0; const timers = new Map(), calls = [], changes = [], committed = [];
+  let now = 0, serial = 0;
+  /** @type {Map<import('../types/ui-clock.js').TimerHandle,{fn:()=>void,at:number}>} */ const timers = new Map();
+  /** @type {ActionCall[]} */ const calls = [];
+  /** @type {Readonly<import('../types/catalog.js').CatalogActionSnapshot>[]} */ const changes = [];
+  /** @type {import('../types/catalog.js').CatalogAction[]} */ const committed = [];
+  /** @type {import('../types/ui-clock.js').TimerClock&{now():number}} */
   const clock = { now: () => now, setTimeout(fn, ms) { timers.set(++serial, { fn, at: now + ms }); return serial; }, clearTimeout(id) { timers.delete(id); } };
+  /** @type {ActionApi} */
   const api = {
     startCatalogSync(...args) { calls.push(["start", ...args]); return (overrides.start || (() => ({ id: "canonical-sync", source_id: "source-a", state: "in_progress" })))(...args); },
     getCatalogSyncOperation(...args) { calls.push(["read", ...args]); return (overrides.read || (() => operation()))(...args); },
@@ -21,6 +33,7 @@ async function harness(overrides = {}) {
   };
   const owner = createCatalogActions({ api, clock, onChange: view => changes.push(view), onCommitted: action => committed.push(action) });
   owner.setContext(context());
+  /** @param {number} ms */
   async function advance(ms) {
     const until = now + ms;
     while (true) {
@@ -36,11 +49,11 @@ test("sync acceptance follows the returned canonical ID and only the status GET 
   let reads = 0;
   const h = await harness({ read: () => ++reads === 1 ? operation() : operation("completed") });
   await h.owner.submit("sync", { sourceId: "source-a", operationId: "requested-sync" }); await settle();
-  assert.equal(h.owner.getSnapshot().operation.state, "in_progress");
+  assert.equal(requiredValue(h.owner.getSnapshot().operation).state, "in_progress");
   assert.match(h.owner.getSnapshot().message, /in progress/i);
-  assert.equal(h.calls.find(call => call[0] === "read")[2], "canonical-sync");
+  assert.equal(requiredValue(h.calls.find(call => call[0] === "read"))[2], "canonical-sync");
   await h.advance(1000);
-  assert.equal(h.owner.getSnapshot().operation.state, "completed");
+  assert.equal(requiredValue(h.owner.getSnapshot().operation).state, "completed");
   assert.equal(h.owner.getSnapshot().observation, "done");
   assert.equal(h.calls.filter(call => call[0] === "activate").length, 0);
   assert.equal(h.timers.size, 0); h.owner.dispose();
@@ -63,7 +76,7 @@ test("route, auth and selected revision changes abort owned reads and suppress l
   for (const next of [{ route: "run", authenticated: true }, { route: "runbooks", authenticated: false }, context(selection())]) {
     const wait = deferred(); const h = await harness({ read: () => wait.promise });
     void h.owner.resumeSync({ sourceId: "source-a", operationId: "canonical-sync" }); await settle();
-    const signal = h.calls[0][3].signal;
+    const signal = requiredValue(h.calls[0][3]).signal;
     h.owner.setContext(next); assert.equal(signal.aborted, true);
     wait.resolve(operation("completed")); await settle();
     assert.equal(h.owner.getSnapshot().operation, null); assert.equal(h.timers.size, 0); h.owner.dispose();
@@ -75,7 +88,7 @@ test("failed and cancelled are canonical results and never activate or replace t
     const h = await harness({ read: () => operation(state) });
     h.owner.setContext(context(selection()));
     await h.owner.resumeSync({ sourceId: "source-a", operationId: "canonical-sync" });
-    assert.equal(h.owner.getSnapshot().operation.state, state);
+    assert.equal(requiredValue(h.owner.getSnapshot().operation).state, state);
     assert.equal(h.calls.filter(call => call[0] === "activate").length, 0);
     assert.equal(h.timers.size, 0); h.owner.dispose();
   }
@@ -101,7 +114,7 @@ test("transient read failures use bounded backoff and observation has an explici
   await live.owner.resumeSync({ sourceId: "source-a", operationId: "canonical-sync" });
   await live.advance(180000);
   assert.equal(live.owner.getSnapshot().observation, "stopped");
-  assert.equal(live.owner.getSnapshot().operation.state, "in_progress");
+  assert.equal(requiredValue(live.owner.getSnapshot().operation).state, "in_progress");
   assert.match(live.owner.getSnapshot().message, /observation.*stopped/i);
   assert.equal(live.timers.size, 0); live.owner.dispose();
 });
@@ -109,7 +122,7 @@ test("transient read failures use bounded backoff and observation has an explici
 test("activation requires the exact selected ready revision, explicit confirmation and current context", async () => {
   const h = await harness(); h.owner.setContext(context(selection()));
   await h.owner.submit("activate", { sourceId: "source-a", commit });
-  assert.equal(h.calls.length, 0); assert.equal(h.owner.getSnapshot().confirmation.commit, commit);
+  assert.equal(h.calls.length, 0); assert.equal(requiredValue(h.owner.getSnapshot().confirmation).commit, commit);
   h.owner.cancelActivation(); await h.owner.confirmActivation(); assert.equal(h.calls.length, 0);
   await h.owner.submit("activate", { sourceId: "source-a", commit: "c".repeat(40) });
   assert.equal(h.owner.getSnapshot().confirmation, null);
@@ -136,7 +149,7 @@ test("manual stop and disposal retire pending reads even if the API ignores abor
   const wait = deferred(); const h = await harness({ read: () => wait.promise });
   const pending = h.owner.resumeSync({ sourceId: "source-a", operationId: "canonical-sync" }); await settle();
   h.owner.stopObservation(); await pending;
-  assert.equal(h.calls[0][3].signal.aborted, true); assert.equal(h.timers.size, 0);
+  assert.equal(requiredValue(h.calls[0][3]).signal.aborted, true); assert.equal(h.timers.size, 0);
   h.owner.dispose(); wait.reject(new Error("retired")); await settle(); assert.equal(h.calls.length, 1);
 });
 
@@ -150,7 +163,7 @@ test("immediate stop and resume cannot let the old read finish or retry the new 
   assert.match(h.owner.getSnapshot().message, /checking/i);
   fresh.resolve(operation("completed")); await second; await first;
   old.resolve(operation("failed")); await settle();
-  assert.equal(h.owner.getSnapshot().operation.state, "completed");
+  assert.equal(requiredValue(h.owner.getSnapshot().operation).state, "completed");
   assert.equal(h.timers.size, 0); h.owner.dispose();
 });
 

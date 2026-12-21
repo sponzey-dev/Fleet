@@ -2,6 +2,7 @@ pub mod controller_data;
 pub mod id;
 pub mod identity;
 pub mod logging;
+pub mod openbao;
 pub mod redaction;
 pub mod settings;
 

@@ -1,5 +1,35 @@
 //! Shared Application contracts and real SQLite concurrency; crypto/clock/local authority are controlled fixtures.
 
+struct TestAllowStorage;
+impl fleet_application::storage_admission::NewWorkStorageCheck for TestAllowStorage {
+    fn check_new_work(
+        &self,
+    ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError> {
+        Ok(())
+    }
+}
+
+struct TestRejectStorage {
+    calls: std::sync::atomic::AtomicUsize,
+    reject_on: usize,
+    reason: fleet_domain::storage_pressure::CapacityBlockReason,
+}
+impl fleet_application::storage_admission::NewWorkStorageCheck for TestRejectStorage {
+    fn check_new_work(
+        &self,
+    ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError> {
+        let call = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if call == self.reject_on {
+            Err(fleet_application::storage_admission::StorageAdmissionError::new(self.reason))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 use super::{fixture_store, legacy_snapshot, table_snapshot};
 use crate::SqliteStore;
 use fleet_application::admin_identity::*;
@@ -7,6 +37,207 @@ use fleet_domain::*;
 use std::cell::Cell;
 
 const CURRENT_PASSWORD: &str = "fixture current password";
+
+#[test]
+fn sqlite_command_storage_guard_rechecks_before_commit_and_preserves_the_whole_bundle() {
+    use fleet_application::storage_admission::{ObservedStorageAdmission, StorageAdmissionScope};
+    use fleet_application::storage_observation::{
+        StorageCapacityObservation, StorageLocation, StorageLocationCapacity,
+        StorageObservationError, StorageProtectionSettings, StorageVolumeCapacity,
+    };
+    use fleet_application::{
+        AdminJobCommitError, CommandCreationMetadata, CreateAuthorizedCommandJob,
+        CreateAuthorizedCommandJobError, CreateCommandJobInput, TaskEnvelopeSigner,
+    };
+    use fleet_domain::storage_pressure::{CapacityBlockReason, CapacitySample};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+    struct Signer;
+    impl TaskEnvelopeSigner for Signer {
+        type Error = &'static str;
+        fn sign(&mut self, _: &str) -> Result<String, Self::Error> {
+            Ok("fixture-signature".to_owned())
+        }
+    }
+    for case in [
+        "low",
+        "unknown",
+        "stale",
+        "stale_at_commit",
+        "warning",
+        "normal",
+        "unauthorized",
+    ] {
+        let mut store = crate::SqliteStore::in_memory().unwrap();
+        fleet_application::AgentRepository::save(
+            &mut store,
+            Agent::new(
+                AgentId::new("storage-agent").unwrap(),
+                AgentName::new("storage-agent").unwrap(),
+                AgentIdentity {
+                    public_key: AgentPublicKey::new("fixture-public").unwrap(),
+                    fingerprint: AgentFingerprint::new("0123456789abcdef").unwrap(),
+                },
+            ),
+        )
+        .unwrap();
+        let digest = "9f".repeat(32);
+        fleet_application::AdminTokenRepository::insert_admin_token_hash(&mut store, &digest)
+            .unwrap();
+        let record =
+            fleet_application::AdminTokenRepository::find_admin_token_record(&store, &digest)
+                .unwrap()
+                .unwrap();
+        let principal = AdminMutationPrincipal::legacy(&digest, &record).unwrap();
+        if case == "unauthorized" {
+            initialize_owner(&mut store, &FixtureGenerator::new());
+        }
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let available = if case == "low" {
+            10
+        } else if case == "warning" {
+            11
+        } else {
+            30
+        };
+        let observation = StorageCapacityObservation {
+            observed_at: now,
+            elapsed: Duration::from_millis(1),
+            volumes: vec![StorageVolumeCapacity {
+                volume_id: 1,
+                capacity: CapacitySample::new(100, available, now).unwrap(),
+            }],
+            locations: vec![
+                StorageLocationCapacity {
+                    location: StorageLocation::ControllerDatabase,
+                    volume: Ok(1),
+                },
+                StorageLocationCapacity {
+                    location: StorageLocation::ControllerArtifacts,
+                    volume: if case == "unknown" {
+                        Err(StorageObservationError::PermissionDenied)
+                    } else {
+                        Ok(1)
+                    },
+                },
+            ],
+        };
+        let checks = AtomicUsize::new(0);
+        let clock = || {
+            let n = checks.fetch_add(1, Ordering::Relaxed);
+            if case == "stale" || (case == "stale_at_commit" && n > 0) {
+                now + Duration::from_secs(1) + Duration::from_nanos(1)
+            } else {
+                now
+            }
+        };
+        let guard = ObservedStorageAdmission::new(
+            StorageAdmissionScope::Controller,
+            observation,
+            StorageProtectionSettings::new(10, 20).unwrap(),
+            &clock,
+        );
+        let before = table_snapshot(
+            &store,
+            &[
+                "jobs",
+                "task_assignments",
+                "job_targets",
+                "approval_requests",
+                "audit_events",
+            ],
+        );
+        let result = CreateAuthorizedCommandJob::execute(
+            &mut store,
+            &principal,
+            &FixtureOperation,
+            &mut Signer,
+            CreateCommandJobInput {
+                job_id: "storage-command".to_owned(),
+                target_agent_ids: vec!["storage-agent".to_owned()],
+                program: "systemctl".to_owned(),
+                args: vec!["restart".to_owned(), "nginx".to_owned()],
+                timeout: Duration::from_secs(30),
+                confirmed_high_risk: true,
+                confirmed_by: "spoof".to_owned(),
+                issued_at: now,
+                expires_at: now + Duration::from_secs(120),
+                nonce_prefix: "storage-command".to_owned(),
+                approval_request_id: "storage-approval".to_owned(),
+                approval_expires_at: now + Duration::from_secs(120),
+            },
+            &CommandCreationMetadata::new(
+                1,
+                None,
+                "explicit_ids",
+                "[\"storage-agent\"]".to_owned(),
+            )
+            .unwrap(),
+            &guard,
+        );
+        if matches!(case, "normal" | "warning") {
+            assert!(result.is_ok(), "{case}");
+            assert_eq!(
+                checks.load(Ordering::Relaxed),
+                2,
+                "both canonical boundaries {case}"
+            );
+            assert_ne!(
+                table_snapshot(
+                    &store,
+                    &[
+                        "jobs",
+                        "task_assignments",
+                        "job_targets",
+                        "approval_requests",
+                        "audit_events"
+                    ]
+                ),
+                before
+            );
+        } else {
+            if case == "unauthorized" {
+                assert!(matches!(
+                    result,
+                    Err(CreateAuthorizedCommandJobError::Commit(
+                        AdminJobCommitError::Authorization(AdminAccessError::Unauthorized)
+                    ))
+                ));
+                assert_eq!(
+                    checks.load(Ordering::Relaxed),
+                    0,
+                    "authority precedes storage diagnosis"
+                );
+            } else {
+                let reason = if case == "low" {
+                    CapacityBlockReason::LowSpace
+                } else if case == "unknown" {
+                    CapacityBlockReason::Unavailable
+                } else {
+                    CapacityBlockReason::Stale
+                };
+                assert!(
+                    matches!(result, Err(CreateAuthorizedCommandJobError::Commit(AdminJobCommitError::Storage(error))) if error.reason() == reason),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                table_snapshot(
+                    &store,
+                    &[
+                        "jobs",
+                        "task_assignments",
+                        "job_targets",
+                        "approval_requests",
+                        "audit_events"
+                    ]
+                ),
+                before,
+                "no partial effects {case}"
+            );
+        }
+    }
+}
 
 fn assert_authorized_command_contract<R>(store: &mut R) -> AdminMutationPrincipal
 where
@@ -70,6 +301,44 @@ where
         .unwrap()
         .unwrap();
     let legacy = AdminMutationPrincipal::legacy(&digest, &record).unwrap();
+    for (reject_on, reason) in [
+        (
+            1,
+            fleet_domain::storage_pressure::CapacityBlockReason::LowSpace,
+        ),
+        (
+            2,
+            fleet_domain::storage_pressure::CapacityBlockReason::Stale,
+        ),
+    ] {
+        let storage = TestRejectStorage {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reject_on,
+            reason,
+        };
+        let id = format!("guard-contract-storage-{reject_on}");
+        let denied = CreateAuthorizedCommandJob::execute(
+            store,
+            &legacy,
+            &FixtureOperation,
+            &mut Signer,
+            input(&id),
+            &metadata,
+            &storage,
+        );
+        assert!(
+            matches!(denied, Err(CreateAuthorizedCommandJobError::Commit(AdminCommandCommitError::Storage(error))) if error.reason() == reason)
+        );
+        assert_eq!(
+            storage.calls.load(std::sync::atomic::Ordering::Relaxed),
+            reject_on
+        );
+        assert!(
+            fleet_application::JobQueryRepository::find_job_summary(store, &id)
+                .unwrap()
+                .is_none()
+        );
+    }
     let output = CreateAuthorizedCommandJob::execute(
         store,
         &legacy,
@@ -77,6 +346,7 @@ where
         &mut Signer,
         input("guard-contract-legacy"),
         &metadata,
+        &TestAllowStorage,
     )
     .unwrap();
     use fleet_application::admin_approval::{
@@ -107,6 +377,7 @@ where
         &mut Signer,
         input("guard-contract-legacy-after-cutover"),
         &metadata,
+        &TestAllowStorage,
     );
     assert!(matches!(
         retired,
@@ -130,6 +401,7 @@ where
         &mut Signer,
         input("guard-contract-before"),
         &metadata,
+        &TestAllowStorage,
     )
     .unwrap();
     let pending = output.approval_request.unwrap();
@@ -161,6 +433,7 @@ where
         &mut Signer,
         input("guard-contract-denied"),
         &metadata,
+        &TestAllowStorage,
     );
     assert!(matches!(
         denied,
@@ -212,6 +485,7 @@ where
         &mut Signer,
         input("guard-contract-before"),
         &metadata,
+        &TestAllowStorage,
     );
     assert!(matches!(
         duplicate,
@@ -226,7 +500,8 @@ where
             &FixtureOperation,
             &mut Signer,
             input("guard-contract-after"),
-            &metadata
+            &metadata,
+            &TestAllowStorage,
         )
         .is_ok()
     );
@@ -304,6 +579,21 @@ fn create_structured_contract_job<
     fleet_application::AuthorizedJobCreationOutput,
     fleet_application::AdminStructuredJobError<crate::StoreError, &'static str>,
 > {
+    create_structured_contract_job_with_storage(store, principal, id, runbook, &TestAllowStorage)
+}
+
+fn create_structured_contract_job_with_storage<
+    R: fleet_application::AdminStructuredJobRepository<Error = crate::StoreError>,
+>(
+    store: &mut R,
+    principal: &AdminMutationPrincipal,
+    id: &str,
+    runbook: bool,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> Result<
+    fleet_application::AuthorizedJobCreationOutput,
+    fleet_application::AdminStructuredJobError<crate::StoreError, &'static str>,
+> {
     use fleet_application::{
         CreateAuthorizedStructuredJob, CreateDriftCheckJobInput, CreateRunbookJobInput,
         JobCreationMetadata, TaskEnvelopeSigner,
@@ -349,6 +639,7 @@ fn create_structured_contract_job<
                 approval_expires_at: expires_at,
             },
             &metadata,
+            storage,
         )
     } else {
         CreateAuthorizedStructuredJob::drift(
@@ -371,6 +662,7 @@ fn create_structured_contract_job<
                 approval_expires_at: expires_at,
             },
             &metadata,
+            storage,
         )
     }
 }
@@ -403,6 +695,43 @@ where
     let actor = seed_credential(store, &owner.id, 72, AdminCredentialKind::WebSession);
     let sibling = seed_credential(store, &owner.id, 73, AdminCredentialKind::WebSession);
     let principal = AdminMutationPrincipal::personal(actor.clone());
+    for runbook in [true, false] {
+        for (reject_on, reason) in [
+            (
+                1,
+                fleet_domain::storage_pressure::CapacityBlockReason::LowSpace,
+            ),
+            (
+                2,
+                fleet_domain::storage_pressure::CapacityBlockReason::Stale,
+            ),
+        ] {
+            let storage = TestRejectStorage {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                reject_on,
+                reason,
+            };
+            let id = format!(
+                "structured-storage-{}-{reject_on}",
+                if runbook { "runbook" } else { "drift" }
+            );
+            let denied = create_structured_contract_job_with_storage(
+                store, &principal, &id, runbook, &storage,
+            );
+            assert!(
+                matches!(denied, Err(AdminStructuredJobError::Commit(AdminJobCommitError::Storage(error))) if error.reason() == reason)
+            );
+            assert_eq!(
+                storage.calls.load(std::sync::atomic::Ordering::Relaxed),
+                reject_on
+            );
+            assert!(
+                JobQueryRepository::find_job_summary(store, &id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
     for runbook in [true, false] {
         let id = if runbook {
             "structured-before-runbook"
@@ -481,6 +810,28 @@ where
 fn sqlite_authorized_structured_jobs_preserve_provenance_and_deny_revoked_contexts() {
     let mut store = SqliteStore::in_memory().unwrap();
     assert_authorized_structured_contract(&mut store);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "approval_requests",
+        "audit_events",
+    ] {
+        let column = match table {
+            "jobs" => "id",
+            "audit_events" => "target",
+            _ => "job_id",
+        };
+        let rows = store
+            .connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE 'structured-storage-%'"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "storage rejection rolls back every {table} effect");
+    }
     let provenance = store.connection.query_row("SELECT drift_policy_id,drift_policy_version,drift_purpose FROM jobs WHERE id='structured-before-drift'",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?))).unwrap();
     assert_eq!(
         provenance,
@@ -509,6 +860,20 @@ fn create_catalog_contract_job<
     fleet_application::CreateRunbookJobOutput,
     fleet_application::AuthorizedCatalogJobError<crate::StoreError, &'static str>,
 > {
+    create_catalog_contract_job_with_storage(store, principal, id, &TestAllowStorage)
+}
+
+fn create_catalog_contract_job_with_storage<
+    R: fleet_application::AdminCatalogJobRepository<Error = crate::StoreError>,
+>(
+    store: &mut R,
+    principal: &AdminMutationPrincipal,
+    id: &str,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> Result<
+    fleet_application::CreateRunbookJobOutput,
+    fleet_application::AuthorizedCatalogJobError<crate::StoreError, &'static str>,
+> {
     struct Signer;
     impl fleet_application::TaskEnvelopeSigner for Signer {
         type Error = &'static str;
@@ -522,6 +887,7 @@ fn create_catalog_contract_job<
         &FixtureOperation,
         &mut Signer,
         catalog_contract_input(id),
+        storage,
     )
 }
 fn assert_authorized_catalog_contract<R>(store: &mut R) -> AdminMutationPrincipal
@@ -546,6 +912,36 @@ where
     let actor = seed_credential(store, &owner.id, 74, AdminCredentialKind::WebSession);
     let sibling = seed_credential(store, &owner.id, 75, AdminCredentialKind::WebSession);
     let principal = AdminMutationPrincipal::personal(actor.clone());
+    for (reject_on, reason) in [
+        (
+            1,
+            fleet_domain::storage_pressure::CapacityBlockReason::LowSpace,
+        ),
+        (
+            2,
+            fleet_domain::storage_pressure::CapacityBlockReason::Stale,
+        ),
+    ] {
+        let storage = TestRejectStorage {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reject_on,
+            reason,
+        };
+        let id = format!("catalog-storage-{reject_on}");
+        let denied = create_catalog_contract_job_with_storage(store, &principal, &id, &storage);
+        assert!(
+            matches!(denied, Err(CreateCatalogRunbookJobError::Repository(AdminJobCommitError::Storage(error))) if error.reason() == reason)
+        );
+        assert_eq!(
+            storage.calls.load(std::sync::atomic::Ordering::Relaxed),
+            reject_on
+        );
+        assert!(
+            JobQueryRepository::find_job_summary(store, &id)
+                .unwrap()
+                .is_none()
+        );
+    }
     let created = create_catalog_contract_job(store, &principal, "catalog-before").unwrap();
     assert_eq!(created.targets.len(), 2);
     assert_eq!(
@@ -588,6 +984,30 @@ where
 fn sqlite_authorized_catalog_jobs_recheck_human_authority_and_roll_back_every_effect() {
     let mut store = SqliteStore::in_memory().unwrap();
     let principal = assert_authorized_catalog_contract(&mut store);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "approval_requests",
+        "audit_events",
+        "job_catalog_runbook_provenance",
+    ] {
+        let column = match table {
+            "jobs" => "id",
+            "audit_events" => "target",
+            _ => "job_id",
+        };
+        let rows = store
+            .connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE 'catalog-storage-%'"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "storage rejection rolls back every {table} effect");
+    }
+
     let counts = |store: &SqliteStore| {
         store.connection.query_row("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM job_catalog_runbook_provenance),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM job_targets),(SELECT count(*) FROM approval_requests),(SELECT count(*) FROM audit_events)",[],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?))).unwrap()
     };
@@ -918,6 +1338,21 @@ fn approve_remediation_contract<
     fleet_application::ApproveRemediationRunbookJobOutput,
     fleet_application::admin_remediation::AdminRemediationError<&'static str>,
 > {
+    approve_remediation_contract_with_storage(store, principal, id, &TestAllowStorage)
+}
+
+fn approve_remediation_contract_with_storage<
+    R: fleet_application::admin_approval::AdminApprovalRepository
+        + fleet_application::admin_remediation::AdminRemediationRead,
+>(
+    store: &mut R,
+    principal: &AdminMutationPrincipal,
+    id: &str,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> Result<
+    fleet_application::ApproveRemediationRunbookJobOutput,
+    fleet_application::admin_remediation::AdminRemediationError<&'static str>,
+> {
     struct Signer;
     impl fleet_application::TaskEnvelopeSigner for Signer {
         type Error = &'static str;
@@ -943,6 +1378,7 @@ fn approve_remediation_contract<
             expires_at: now + std::time::Duration::from_secs(120),
             nonce_prefix: format!("nonce-{id}"),
         },
+        storage,
     )
 }
 fn assert_authorized_remediation_contract<R>(store: &mut R) -> AdminMutationPrincipal
@@ -952,7 +1388,8 @@ where
         + fleet_application::admin_remediation::AdminRemediationRead
         + fleet_application::RemediationRequestRepository<Error = crate::StoreError>
         + fleet_application::AgentRepository<Error = crate::StoreError>
-        + fleet_application::JobQueryRepository<Error = crate::StoreError>,
+        + fleet_application::JobQueryRepository<Error = crate::StoreError>
+        + fleet_application::AuditRepository<Error = crate::StoreError>,
 {
     use fleet_application::admin_remediation::AdminRemediationError;
     fleet_application::AgentRepository::save(
@@ -972,6 +1409,8 @@ where
         "remed-contract-after",
         "remed-contract-denied",
         "remed-contract-fault",
+        "remed-storage-1",
+        "remed-storage-2",
     ] {
         fleet_application::RemediationRequestRepository::save_remediation_request(
             store,
@@ -997,6 +1436,52 @@ where
     let actor = seed_credential(store, &owner.id, 80, AdminCredentialKind::WebSession);
     let sibling = seed_credential(store, &owner.id, 81, AdminCredentialKind::WebSession);
     let principal = AdminMutationPrincipal::personal(actor.clone());
+    for (reject_on, reason) in [
+        (
+            1,
+            fleet_domain::storage_pressure::CapacityBlockReason::LowSpace,
+        ),
+        (
+            2,
+            fleet_domain::storage_pressure::CapacityBlockReason::Stale,
+        ),
+    ] {
+        let id = format!("remed-storage-{reject_on}");
+        let requested = request_remediation_contract(store, &principal, &id).unwrap();
+        let before_audits = fleet_application::AuditRepository::list(store, 1000).unwrap();
+        let storage = TestRejectStorage {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reject_on,
+            reason,
+        };
+        let denied = approve_remediation_contract_with_storage(store, &principal, &id, &storage);
+        assert!(
+            matches!(denied, Err(AdminRemediationError::Storage(error)) if error.reason() == reason)
+        );
+        assert_eq!(
+            storage.calls.load(std::sync::atomic::Ordering::Relaxed),
+            reject_on
+        );
+        assert!(
+            fleet_application::JobQueryRepository::find_job_summary(store, &format!("job-{id}"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.remediation_for_action(&id).unwrap(),
+            Some(requested.remediation)
+        );
+        assert_eq!(
+            store
+                .approval_for_remediation_action(&format!("approval-{id}"))
+                .unwrap(),
+            Some(requested.approval)
+        );
+        assert_eq!(
+            fleet_application::AuditRepository::list(store, 1000).unwrap(),
+            before_audits
+        );
+    }
     let requested =
         request_remediation_contract(store, &principal, "remed-contract-before").unwrap();
     assert_eq!(requested.approval.requester, owner.id.as_str());
@@ -1161,6 +1646,70 @@ fn sqlite_authorized_remediation_commits_every_effect_or_rolls_back() {
         approve_remediation_contract(&mut store, &principal, "remed-contract-after"),
         Err(AdminRemediationError::Invalid(_))
     ));
+}
+
+#[test]
+fn sqlite_authorized_cancellation_also_cancels_remediation_request() {
+    let mut store = SqliteStore::in_memory().unwrap();
+    let principal = assert_authorized_remediation_contract(&mut store);
+    store.connection.execute_batch("CREATE TRIGGER fixture_remediation_cancel_fault BEFORE INSERT ON audit_events WHEN NEW.action='remediation_job_canceled' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(cancel_contract_job(&mut store, &principal, "job-remed-contract-before").is_err());
+    assert_eq!(
+        store
+            .find_job_summary("job-remed-contract-before")
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert_eq!(
+        store
+            .find_remediation_request_record("remed-contract-before")
+            .unwrap()
+            .unwrap()
+            .status,
+        "job_created"
+    );
+    assert!(
+        store
+            .list_task_assignment_summaries_for_job("job-remed-contract-before")
+            .unwrap()
+            .iter()
+            .all(|assignment| assignment.status == "queued")
+    );
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fixture_remediation_cancel_fault")
+        .unwrap();
+    cancel_contract_job(&mut store, &principal, "job-remed-contract-before").unwrap();
+    assert_eq!(
+        store
+            .find_job_summary("job-remed-contract-before")
+            .unwrap()
+            .unwrap()
+            .status,
+        "canceled"
+    );
+    assert_eq!(
+        store
+            .find_remediation_request_record("remed-contract-before")
+            .unwrap()
+            .unwrap()
+            .status,
+        "canceled"
+    );
+    let repeated =
+        cancel_contract_job(&mut store, &principal, "job-remed-contract-before").unwrap();
+    assert!(repeated.canceled.is_empty());
+    assert_eq!(
+        store
+            .list_audit_events_by_category(AuditCategory::Policy, 100)
+            .unwrap()
+            .iter()
+            .filter(|event| event.action == "remediation_job_canceled")
+            .count(),
+        1
+    );
 }
 
 struct FixtureOperation;

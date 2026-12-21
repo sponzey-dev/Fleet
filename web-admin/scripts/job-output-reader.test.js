@@ -3,17 +3,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createJobOutputReader, OUTPUT_WINDOW_BYTES, OUTPUT_WINDOW_FRAGMENTS, OutputReadError } from "../job-output-reader.js";
 import { ApiHttpError } from "../api-client.js";
+import {deferred,requiredValue} from "./test-support.js";
 
+/** @param {string} s */
 const bytes = (s) => new TextEncoder().encode(s).length;
+/** @param {{key?:string,agent?:string,stream?:string,sequence?:string,offset?:string,data?:string,total?:string}} [options] @returns {import('../job-output-reader.js').StoredFragment} */
 function fragment({ key = "1", agent = "a", stream = "stdout", sequence = "0", offset = "0", data = "x", total = String(bytes(data)) } = {}) {
   return { chunk_key: key, agent_id: agent, stream, sequence, offset_bytes: offset, total_bytes: total, data,
     chunk_complete: BigInt(offset) + BigInt(bytes(data)) === BigInt(total) };
 }
+/** @param {readonly unknown[]} [items] @param {{cursor?:string,more?:boolean,caught?:boolean,history?:string,status?:string}} [options] */
 function page(items = [], { cursor = "op1.c1", more = false, caught = !more, history = "tracked", status = "running" } = {}) {
   return { items, next_after: cursor, has_more: more, caught_up: caught, history, job_status: status };
 }
+/** @param {unknown[]} pages */
 function harness(pages) {
-  const calls = [];
+  /** @type {{id:string,options:Parameters<import('../job-output-reader.js').OutputPageApi['getJobOutputPage']>[1]}[]} */ const calls = [];
   const reader = createJobOutputReader({ api: { getJobOutputPage: async (id, options) => {
     calls.push({ id, options }); const value = pages.shift();
     if (value instanceof Error) throw value;
@@ -32,7 +37,7 @@ test("late sequences and interleaved Agents preserve append cursor while display
   const result = await reader.read("job-1", { signal });
   assert.equal(result.pages, 3); assert.equal(result.added, 3); assert.equal(result.caughtUp, true);
   assert.deepEqual(calls.map((c) => c.options.after), [undefined, "op1.first", "op1.second"]);
-  assert(result.text.indexOf("b0") < result.text.indexOf("b1"));
+  assert(result.text.includes("[b · stdout]\nb0b1"));
   assert(!result.text.includes("not present"));
   assert.equal(result.fragments.map((f) => f.data).sort().join("|"), "aerr|b0|b1");
 });
@@ -102,10 +107,11 @@ test("byte window evicts old fragments, keeps current text and does not assemble
   const { reader, signal } = harness(pages);
   let result;
   for (let i = 0; i < 8; i += 1) result = await reader.read("job-1", { signal });
+  assert(result,"the bounded read loop must produce its final snapshot");
   assert.equal(result.caughtUp, true); assert.equal(result.trimmed, true);
   assert(bytes(result.text) <= OUTPUT_WINDOW_BYTES);
   assert(result.fragments.length < 30); assert(result.fragments.length <= OUTPUT_WINDOW_FRAGMENTS);
-  assert.equal(result.fragments.at(-1).offset_bytes, String(29 * bytes(data)));
+  assert.equal(requiredValue(result.fragments.at(-1)).offset_bytes, String(29 * bytes(data)));
   assert(result.text.includes("outside this view"));
 });
 
@@ -116,6 +122,7 @@ test("count window is bounded for empty rows and history pages replace rather th
   const { reader, signal } = harness(pages);
   let result;
   for (let i = 0; i < 5; i += 1) result = await reader.read("job-1", { signal });
+  assert(result,"the bounded read loop must produce its final snapshot");
   assert.equal(result.fragments.length, OUTPUT_WINDOW_FRAGMENTS); assert.equal(result.trimmed, true);
   pages.push(page([fragment({ key: "1", data: "" })], { cursor: "op1.old" }));
   await assert.rejects(reader.read("job-1", { signal }), (error) => error instanceof OutputReadError && error.kind === "conflict");
@@ -130,16 +137,16 @@ test("count window is bounded for empty rows and history pages replace rather th
 });
 
 test("reset, scope changes, disposal and abort prevent late writes to the active window", async () => {
-  let resolve;
-  const calls = [];
+  const response=deferred();
+  /** @type {{id:string,options:Parameters<import('../job-output-reader.js').OutputPageApi['getJobOutputPage']>[1]}[]} */ const calls = [];
   const reader = createJobOutputReader({ api: { getJobOutputPage: (id, options) => {
-    calls.push({ id, options }); return new Promise((yes) => { resolve = yes; });
+    calls.push({ id, options }); return response.promise;
   } } });
   reader.reset("job-1"); const abort = new AbortController();
   const pending = reader.read("job-1", { signal: abort.signal });
-  const check = assert.rejects(pending, (error) => error.name === "AbortError");
+  const check = assert.rejects(pending, (error) => error instanceof DOMException && error.name === "AbortError");
   reader.reset("job-2", { agentId: "other" }); abort.abort();
-  resolve(page([fragment({ data: "retired" })])); await check;
+  response.resolve(page([fragment({ data: "retired" })])); await check;
   assert.equal(reader.getSnapshot().fragments.length, 0);
   const already = new AbortController(); already.abort();
   await assert.rejects(reader.read("job-2", { signal: already.signal }), (error) => error === already.signal.reason);
@@ -151,7 +158,8 @@ test("stale or failed reads propagate without legacy fallback or cursor persiste
   for (const status of [400, 401, 403, 404, 409, 413, 500]) {
     let legacy = 0;
     const error = new ApiHttpError("safe", status);
-    const reader = createJobOutputReader({ api: { getJobOutputPage: async () => { throw error; }, getJobOutput: async () => { legacy += 1; return []; } } });
+    const api={getJobOutputPage:async()=>{throw error;},getJobOutput:async()=>{legacy+=1;return [];}};
+    const reader = createJobOutputReader({api});
     reader.reset("job-1");
     await assert.rejects(reader.read("job-1", { signal: new AbortController().signal }), (value) => value === error);
     assert.equal(legacy, 0); assert.equal(reader.getSnapshot().history, null);
@@ -184,10 +192,10 @@ test("nonprogressing cursor and changed history stop without replacing accepted 
 });
 
 test("abort releases the reader immediately even when a page API ignores its signal", async () => {
-  let resolve; let calls = 0;
+  const response=deferred();let calls = 0;
   const reader = createJobOutputReader({ api: { getJobOutputPage: async () => {
     calls += 1;
-    return calls === 1 ? new Promise((yes) => { resolve = yes; }) : page([fragment({ data: "new" })]);
+    return calls === 1 ? response.promise : page([fragment({ data: "new" })]);
   } } });
   reader.reset("job-1"); const first = new AbortController(); let rejected = false;
   const pending = reader.read("job-1", { signal: first.signal }).catch((error) => { rejected = error === first.signal.reason; });
@@ -198,7 +206,7 @@ test("abort releases the reader immediately even when a page API ignores its sig
     const result = await reader.read("job-1", { signal: new AbortController().signal });
     assert.equal(result.fragments[0].data, "new");
   } finally {
-    resolve(page([fragment({ data: "retired" })])); await pending;
+    response.resolve(page([fragment({ data: "retired" })])); await pending;
   }
   assert.equal(reader.getSnapshot().fragments[0].data, "new");
 });
@@ -208,7 +216,7 @@ test("a conflict within one page commits neither its first item nor a new cursor
     page([fragment({ data: "a" }), fragment({ key: "2", data: "b" })]),
     page([fragment({ data: "valid" })]),
   ]);
-  await assert.rejects(reader.read("job-1", { signal }), (error) => error.kind === "conflict");
+  await assert.rejects(reader.read("job-1", { signal }), (error) => error instanceof OutputReadError && error.kind === "conflict");
   assert.equal(reader.getSnapshot().fragments.length, 0);
   const result = await reader.read("job-1", { signal });
   assert.equal(calls[1].options.after, undefined); assert.equal(result.fragments[0].data, "valid");

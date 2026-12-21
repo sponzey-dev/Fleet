@@ -138,7 +138,7 @@ OpenAPI 문서 범위:
 | Admin API | `/api/agents`, `/api/jobs`, `/api/approvals`, `/api/enrollment-tokens`, `/api/catalog/*`, `/api/controller/signing-rotation/*`, `/api/audit`, `/api/audit/export`, telemetry page API | admin bearer token | 외부 자동화 후보. OpenAPI와 contract test 대상 |
 | Admin beta API | `/api/policies`, `/api/drift/scheduled`, `/api/selectors/preview`, label 변경, key revoke | admin bearer token | 구현되어 있지만 selector rollout과 UX가 더 바뀔 수 있음 |
 | Internal static | `/admin`, `/admin/*`, `/favicon.ico` | 없음 | Web Admin asset serving. REST API 계약이 아님 |
-| Agent WebSocket protocol | `/api/agents/ws` | agent identity proof | `docs/protocol.md` 범위. REST OpenAPI에 포함하지 않음. Persistent TaskAck/TaskStarted/TaskRejected, DriftCheck evidence와 별도 terminal result, Command/no-artifact Runbook output 및 no-artifact Command/Runbook final result는 SQLite report receipt path 사용; DriftEvidence receipt는 Job/Assignment 성공이 아니다. persistent Command/Runbook final은 output summary의 정확한 저장 구간도 확인한다. direct one-shot과 artifact-producing Runbook output/final report는 별도 경로 |
+| Agent WebSocket protocol | `/api/agents/ws` | agent identity proof | `docs/protocol.md` 범위. REST OpenAPI에 포함하지 않음. Persistent TaskAck/TaskStarted/TaskRejected, DriftCheck evidence와 별도 terminal result, Command/일반 Runbook output 및 plain template artifact를 포함한 final result는 Agent journal과 SQLite report receipt path 사용; DriftEvidence receipt는 Job/Assignment 성공이 아니다. persistent Command/Runbook final은 output summary의 정확한 저장 구간도 확인한다. 비밀 Runbook은 body-free profile을 유지한다. Drift 실행 복구는 별도 범위다 |
 
 Public readiness/docs endpoint와 agent enrollment endpoint는 admin bearer token을 쓰지
 않는다. 그 외 `/api/...` 운영 endpoint는 기본적으로 admin bearer token을 요구한다.
@@ -411,6 +411,7 @@ GET /api/controller/identity
   "controller_fingerprint": "<sha256-public-key-fingerprint-hex>",
   "controller_signing_public_key": "<ed25519-public-key-hex>",
   "controller_signing_fingerprint": "<sha256-public-key-fingerprint-hex>",
+  "storage_guard_profile": "fleet_storage_v1",
   "tls_endpoint": {
     "external_url": "https://fleet.example.com",
     "tls_enabled": true
@@ -418,7 +419,9 @@ GET /api/controller/identity
 }
 ```
 
-Agent는 시작 시 저장된 controller fingerprint와 이 응답을 비교한다. 값이 달라지면 explicit re-enroll 없이 연결하지 않는다.
+Agent는 연결마다 저장된 controller fingerprint와 이 응답을 비교한다. 값이 달라지면 explicit re-enroll 없이 연결하지 않는다.
+
+`storage_guard_profile`은 실행 권한이나 공간 측정값이 아닌 구현 지원 정보다. 현재 Controller는 `fleet_storage_v1`을 보낸다. Agent는 인증 필드와 별도로 읽으며 누락·잘못된 타입·중복·미지원 값은 새 실행만 `local_policy`로 거절한다. 기존 결과 재전송·서명된 receipt 처리는 계속한다. 잘못된 인증/TLS 필드 또는 pin 불일치는 연결을 계속 거절한다. 응답은64KiB까지만 읽고 지원 정보의 원문을 진단에 남기지 않는다. 현재 Agent의 기존 metrics body에도 같은 profile을 선언한다. 이는 v2 envelope/서명/receipt 변경이나 구버전 실행 fallback이 아니다.
 
 ## Controller Signing Rotation Status
 
@@ -1098,14 +1101,14 @@ Controller는 raw enrollment token을 hash로 검증하고, 성공 시 token use
 
 ## Command Job API
 
-Command job API는 admin token 인증 후 command job과 controller-signed task assignment를 생성한다. Controller는 job과 assignment를 DB에 저장한 뒤 active authenticated agent session이 있으면 즉시 `task_assignment`를 dispatch한다. 등록된 agent가 disconnected 상태이면 assignment는 queued 상태로 남고, agent가 reconnect하여 session registry에 등록되는 즉시 pending queue drain 대상으로 처리된다. Persistent v2 session에서 Agent는 TaskAck, TaskStarted, 실행 전 TaskRejected를 stable report ID `task-ack`/`task-started`/`task-rejected`의 `Lifecycle` class v2 `task_report`로 journal에 먼저 저장해 보낸다. Controller는 Agent/Job/Assignment owner를 확인하고 `dispatched -> accepted`, `accepted -> started`, `dispatched -> rejected` 상태 전이와 각 Job aggregate/audit/inbox marker를 한 transaction으로 commit한 뒤 signed `stored` receipt를 돌려준다. 거절 사유는 redacted 값으로 Assignment에 저장한다. 재전송은 같은 receipt를 재사용하며 중복 audit를 만들거나 terminal 상태를 되돌리지 않는다. Persistent v2의 Command 출력과 지원되는 no-artifact final report는 commit-before-send 및 receipt 경로를 사용한다. Artifact-producing Runbook의 출력/최종 결과와 직접 one-shot의 `task_result`는 별도 경로다. 별도 output subscribe API는 아직 후속 범위다.
+Command job API는 admin token 인증 후 command job과 controller-signed task assignment를 생성한다. Controller는 job과 assignment를 DB에 저장한 뒤 active authenticated agent session이 있으면 즉시 `task_assignment`를 dispatch한다. 등록된 agent가 disconnected 상태이면 assignment는 queued 상태로 남고, agent가 reconnect하여 session registry에 등록되는 즉시 pending queue drain 대상으로 처리된다. Persistent v2 session에서 Agent는 TaskAck, TaskStarted, 실행 전 TaskRejected를 stable report ID `task-ack`/`task-started`/`task-rejected`의 `Lifecycle` class v2 `task_report`로 journal에 먼저 저장해 보낸다. Controller는 Agent/Job/Assignment owner를 확인하고 `dispatched -> accepted`, `accepted -> started`, `dispatched -> rejected` 상태 전이와 각 Job aggregate/audit/inbox marker를 한 transaction으로 commit한 뒤 signed `stored` receipt를 돌려준다. 거절 사유는 redacted 값으로 Assignment에 저장한다. 재전송은 같은 receipt를 재사용하며 중복 audit를 만들거나 terminal 상태를 되돌리지 않는다. Persistent v2의 Command와 일반 Runbook 출력/final은 plain template artifact를 포함해 commit-before-send와 exact receipt 경로를 사용한다. 비밀 Runbook은 body-free 보고를 유지한다. 직접 one-shot의 `task_result`는 별도 경로다. 별도 output subscribe API는 아직 후속 범위다.
 
 Job과 task assignment는 항상 DB에 먼저 저장된다. WebSocket send는 저장 이후에만 시도할 수 있으며, DB transaction과 WebSocket send는 하나의 원자적 작업으로 취급하지 않는다. 따라서 queued assignment가 source of truth이고, active session dispatch 실패 시 assignment는 queued 상태로 남아 재시도 대상이 된다.
 
-Assignment 상태 모델은 `queued -> dispatched -> accepted -> started -> succeeded/failed/canceled/expired`와 실행 전 `dispatched -> rejected`를 사용한다. Agent가 검증, capability, local policy, busy 상태 등으로 실행을 거부하면 `rejected` terminal 상태가 된다. Operator cancel은 `canceled`, command timeout은 `expired`로 저장하며 둘 다 일반 `failed`와 구분한다. WebSocket write 성공은 `dispatched`까지만 의미하며, persistent TaskAck report 또는 별도 direct ACK가 `accepted`를 기록한다. Persistent TaskStarted report 또는 direct one-shot event가 `started`를 기록한다. Persistent TaskRejected는 이유를 가린 채 journal에 저장되고 exact signed receipt까지 보존되며, 아직 dispatched 상태인 Assignment만 `rejected`로 전이한다. 각 persistent transition은 owner 확인 후 Assignment/Job/audit/inbox marker를 함께 저장한다. G2가 `failed/execution_outcome_unknown`으로 terminal 처리한 뒤 exact owner의 TaskAck/TaskStarted/TaskRejected가 도착하면 audit/inbox disposition과 signed receipt만 추가하고 Assignment/Job/G2 사유는 바꾸지 않는다. G2 이후 matching no-artifact persistent Command/Runbook/DriftCheck final report도 terminal 상태를 유지한 채 signed receipt로 정리하며, 다른 terminal 상태나 사유는 fail-closed한다. receipt는 report/effect 저장 확인이지 실행 성공 증거가 아니다. `output_chunk`는 output 저장 event일 뿐 성공으로 처리하지 않는다. Persistent v2 `final_result`(DriftCheck terminal result 포함)가 persistent assignment 결과를 확정하며, direct one-shot은 별도 `task_result` event를 사용한다.
+Assignment 상태 모델은 `queued -> dispatched -> accepted -> started -> succeeded/failed/canceled/expired`와 실행 전 `dispatched -> rejected`를 사용한다. Agent가 검증, capability, local policy, busy 상태 등으로 실행을 거부하면 `rejected` terminal 상태가 된다. Operator cancel은 `canceled`, command timeout은 `expired`로 저장하며 둘 다 일반 `failed`와 구분한다. WebSocket write 성공은 `dispatched`까지만 의미하며, persistent TaskAck report가 `accepted`를 기록한다. Persistent TaskStarted report가 `started`를 기록한다. Persistent TaskRejected는 이유를 가린 채 journal에 저장되고 exact signed receipt까지 보존되며, 아직 dispatched 상태인 Assignment만 `rejected`로 전이한다. 각 persistent transition은 owner 확인 후 Assignment/Job/audit/inbox marker를 함께 저장한다. G2가 `failed/execution_outcome_unknown`으로 terminal 처리한 뒤 exact owner의 TaskAck/TaskStarted/TaskRejected가 도착하면 audit/inbox disposition과 signed receipt만 추가하고 Assignment/Job/G2 사유는 바꾸지 않는다. G2 이후 matching no-artifact persistent Command/Runbook/DriftCheck final report도 terminal 상태를 유지한 채 signed receipt로 정리하며, 다른 terminal 상태나 사유는 fail-closed한다. receipt는 report/effect 저장 확인이지 실행 성공 증거가 아니다. `output_chunk`는 output 저장 event일 뿐 성공으로 처리하지 않는다. Persistent v2 `final_result`(DriftCheck terminal result 포함)가 persistent assignment 결과를 확정한다.
 Persistent Command와 no-artifact Runbook의 내부 v2 final report에는 필수 `output` summary가 있으며, Controller는 stdout/stderr 각각의 `[0, count)` 조각이 저장되기 전에는 final 결과나 receipt를 확정하지 않는다. `truncated=true` 결과는 성공으로 처리하지 않는다. summary가 없는 구형 final body에는 호환 fallback이 없으므로 Controller와 Agent를 함께 업그레이드해야 한다. 이 확인은 Agent가 journal에 기록한 조각의 전달을 보장할 뿐, task 실행이 만든 모든 출력 byte를 수집했다는 보장은 아니다.
 
-`output_chunk`는 output storage event일 뿐 성공으로 처리하지 않는다. Persistent session 결과는 `final_result` report로, direct one-shot 결과는 별도 `task_result`로 확정된다.
+`output_chunk`는 output storage event일 뿐 성공으로 처리하지 않는다. Persistent session 결과는 `final_result` report로 확정된다.
 
 Agent가 running 중 disconnect되면 Controller는 task result 없이 즉시 실패를 확정하지 않는다. SQLite Controller는 persisted `dispatched_at` + Job 실행 timeout + 5분 grace가 지난 뒤에도 `dispatched`/`accepted`/`started`인 Assignment를 listener bind 전과 30초 주기의 bounded recovery에서 `failed` + `execution_outcome_unknown`으로 수렴시킨다. 이 상태는 Agent process가 실패했다는 증명이 아니라 Controller가 결과를 확인하지 못했다는 뜻이며 자동 재실행하지 않는다. Agent local command는 task timeout과 runner output limit을 계속 적용받는다. 이미 terminal 상태인 assignment에 늦은 result가 도착하면 Controller는 terminal 상태를 덮어쓰지 않는다. Recovery 계약이 없는 Postgres 구성은 Controller가 listener를 열기 전에 startup failure를 반환한다.
 
@@ -1122,6 +1125,24 @@ POST /api/jobs/command
 Authorization: Bearer <admin-token>
 Content-Type: application/json
 ```
+
+현재 미출시 구현의 Command·직접 Runbook/Drift·카탈로그 Runbook 생성 및 Job을 만드는 remediation 승인은 인증·권한 확인 뒤 Controller의 실제 DB/artifact 경로를
+새로 관찰한다. 가용 공간이 부족하거나 측정 불가·오래됨·시각 오류이면 HTTP503과
+`{"error":"storage_pressure","reason":"low_space"}`를 반환한다. `reason`은
+`low_space`, `unavailable`, `stale`, `invalid_time` 중 하나이며 응답은 `Cache-Control: no-store`다.
+최신 권한과 저장 공간을 canonical transaction 안에서 다시 확인하고, 최종 검사 실패도
+Job·할당·승인·감사 생성 전체를 롤백한다. 이 검사는 공간 예약이나 host 실행 권한이 아니다.
+예약 Drift와 이미 durable한 remediation 검증 intent의 신규 생성도 내부 canonical guard를 사용하며, 공간 거절은 기존 결과/receipt와 분리해 유예한다. 이 내부 동작에 새 REST endpoint/권한은 추가하지 않았다. 첫 dispatch의 공간·기한·canonical claim 및 현재 인증 session profile 검사를 연결했다. profile 확인 전/교체/누락·미지원 선언은 queued 유예이며 기존 일반 승인 성공을 실패로 바꾸지 않는다. persistent Command의 로컬 첫 효과 검사도 연결했다. Runbook 준비 전/첫 효과 및 Drift 첫 probe도 local guard를 사용한다. live/retained duplicate 진입도 기존 owner/report를 보존한다. 실제 Agent 선언/상대 지원 확인과 전체 인수는 아직 진행 중이다.
+
+`POST /api/remediations/{remediation_id}/approve`처럼 승인과 새 Job 생성이 결합된 요청도 같은
+503 형식을 사용한다. 이때 승인 결정·remediation 전이·Job/할당·감사는 함께 롤백된다.
+Job을 만들지 않는 approval-request 및 일반 승인/만료/취소는 이 저장 공간 검사로 막지 않는다.
+
+일반 `/api/approvals/{id}/approve`는 공간이 부족해도 승인 결정을 저장하고200을 반환할 수 있다.
+승인 뒤 첫 전송만 queued로 유예하며, 이는 새 접수의503 거절과 다르다. 현재 dispatch의 retained
+capacity·실제 시각 재검사와 Store의 원자적 first claim을 연결했으며, current-session profile과
+Agent 첫 실행·전체 인수까지 완료됐다는 뜻은 아니다. 기존 task의 대상·nonce·서명·기한을 연장하지 않는다.
+
 
 요청:
 
@@ -1370,6 +1391,7 @@ Content-Type: application/json
 - 단일 target drift check는 approval 없이 queued 될 수 있다.
 - 여러 target에 대한 broad drift check는 `pending_approval`과 `approval_request_id`를 반환하고 approve 전까지 dispatch되지 않는다.
 - drift report body는 drift report API로 조회하고, raw command output은 job summary에 포함하지 않는다.
+- Persistent Agent의 단발성 DriftCheck 보고서는 Drift latest/history에서 `agent-reported`로 조회한다. 파일 위반 여부는 보고서 상태에, 검사 실행 완료는 Job과 Assignment 상태에 각각 표시된다.
 
 ### Approval Requests
 
@@ -1510,7 +1532,7 @@ Remediation status:
 - `job_created`: signed runbook job과 assignment metadata가 저장되었다. active agent session이 있으면 저장 이후 dispatch 대상이 된다.
 - `running`: linked job이 실행을 시작했다.
 - `succeeded_pending_verify`: remediation execution은 성공했지만 persisted successful verification Job과 fresh correlated compliant evidence 검증 전이다.
-- `resolved`: persisted successful verification Job과 remediation execution 뒤의 fresh compliant evidence가 remediation과 origin drift를 함께 resolve했다.
+- `resolved`: successful remediation execution과 verification assignment, 정확히 연결된 compliant evidence가 remediation과 origin drift를 함께 resolve했다. Verification Job은 execution 완료 시각보다 빠르지 않게 생성되어야 하며, 저장 timestamp가 초 단위이므로 동초 equality는 허용된다.
 - `failed`, `rejected`, `expired`, `canceled`: terminal 상태다.
 
 List remediation metadata:
@@ -1617,8 +1639,9 @@ Read model and validation rules:
 - approve endpoint는 approval을 승인한 뒤 signed runbook job과 assignment를 store에 저장한다.
 - WebSocket dispatch는 job/assignment 저장 이후에만 가능하다.
 - 수동 `running`, `result`, `verify` endpoint와 동명 CLI command는 호환성 기간 동안 남지만 항상 `409 Conflict`를 반환하며 lifecycle state를 변경하지 않는다.
-- authenticated agent task event가 execution lifecycle을 기록한다. successful verification TaskResult와 remediation execution 뒤의 fresh compliant persisted evidence만 application transaction을 통해 remediation과 origin drift를 `resolved`로 바꾼다.
+- authenticated agent task event가 execution lifecycle을 기록한다. successful execution·verification assignment와 해당 verification Job/Task에 정확히 연결된 compliant persisted evidence만 application transaction을 통해 remediation과 origin drift를 `resolved`로 바꾼다. v2 evidence body에는 Agent timestamp가 없고 Controller가 수신 시각을 persisted `checked_at`에 기록한다. 이 시각과 verification Job 생성 시각은 execution completion보다 빠르면 안 되며, 초 단위 동등값은 허용한다.
 - list/detail 응답의 `lifecycle_source`는 항상 `persisted`다. `verification_job_id`, `verification_assignment_status`, `verification_evidence_status`는 존재하는 correlated row만 표시한다. `verification_assignment_status=failed`는 remediation을 성공으로 표시하지 않는다.
+- 원본이 있는 경우 `origin_drift_report_id`는 원본 drift의 `report_id`와 같은 십진 문자열이다. JSON 숫자 정밀도 손실 없이 기존 실행 Job과 verification Job을 원본 위반에 연결한다. 이 필드들은 기존 응답에 추가된 읽기 전용 metadata다.
 - `origin_drift_report_id`가 없는 historical row는 `legacy_state=legacy_unverified`로 표시하며 자동으로 verified로 승격하지 않는다. recovery가 막힌 row의 `legacy_blocked` reason은 audit에서 확인한다.
 - Web Admin은 수동 lifecycle 버튼을 제공하지 않고 persisted remediation metadata를 표시한다. CLI의 deprecated command는 요청 전 warning을 출력한 뒤 같은 `409` compatibility response를 전달한다.
 
@@ -2212,6 +2235,29 @@ Authorization: Bearer <admin-token>
 내림차순으로 반환한다. 다음 페이지가 있으면 `next_cursor`를 반환하고,
 더 가져올 row가 없으면 `next_cursor`는 `null`이다.
 
+### Fleet Storage Diagnostics (미출시·부분 연결)
+
+```http
+GET /api/storage
+Authorization: Bearer <personal-api-token>
+```
+
+기존 `AgentRead` 권한(owner/admin/operator/viewer)의 읽기 전용 endpoint다. 현재 인증을 확인한 뒤 immutable bootstrap 정책과 bounded monitor cache만 읽는다. 요청이 filesystem probe·journal connection·설정 변경을 시작하지 않는다. query로 경로를 지정할 수 없다. 성공/인증 오류에 `Cache-Control: no-store`를 적용하며 관찰 자료가 없으면200의 `unknown`과 null 측정값을 반환한다. 인증 실패401/403이나 인증/조회 서비스 불가503을 정상 관찰로 바꾸지 않는다.
+
+[OpenAPI StorageStatusResponse](openapi.json)의 모든 바이트·건수·UTC ms·경과 ms·sequence는 canonical10진 **문자열**이다. u64 최대값도 부동소수점으로 변환하지 않으며 unknown은 null이다. signed growth는 byte 차이와 elapsed_ms를 함께 보낸다. 최초/다른 세대/부분/시간 오류는 `unknown`과 고정 reason이며 임의 비율을 만들지 않는다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `state`, `reason` | capacity의 normal/warning/blocked/unknown/stale와 고정 이유.45초 display lifetime이며 실행 허가가 아니다 |
+| `capacity_observed_at_ms`, `usage_observed_at_ms` | 독립 수집 시각. stale이어도 기존 수치/시각을 보존한다 |
+| `completeness`, `usage_freshness` | 사용량 집계 품질 complete/partial와 fresh/stale/unknown/invalid_time. 공간 상태와 독립 |
+| `policy` | 실제 시작 H/W,15초 sample/45초 display/1초 admission 기준. context가 없으면 null |
+| `volumes`, `locations` | 최대8volume·고정2location. `volume-1` 같은 alias는 그 snapshot 안에서만 유효하며 device/mount/private path가 아니다. 남은 바이트는 합산하지 않는다 |
+| `components` | 최대16항목의 고정 file/tree role. length와 allocated bytes, 존재/부분/오류·증가량을 구별. 부분 집계의 total은 null |
+| `logical_journal` | Agent만 사용하는 논리 used/limit/final reserve. 물리 파일 크기와 별개이며 Controller는 null |
+
+현재 persistent Agent의 metrics body `fleet_storage`에도 같은 항목을 명시적으로 변환해 보낸다(`scope=agent`). Controller 응답은 `scope=controller`다. Agent의 최신 metrics HTTP 응답에서는 `body.fleet_storage`를 strict decode한 뒤 조회 시각의 신선도로 투영한다.45초 초과는 stale, 미래 시각은 invalid_time이며 Agent가 보낸 unknown/stale/blocked 제한을 정상으로 올리지 않는다. 누락·미지원 source는 `profile=null,state=unknown,reason=unsupported`, 형식/중복/예산 오류는 null profile과 invalid_observation이다. 이 HTTP projection은 현재 session의 guard 지원 선언이 아니다. DB 원본·다른 telemetry·paged history는 바꾸지 않고 latest 성공/인증 응답은 no-store다. CLI의 `fleet storage status [--agent-id ID] [--json]`은 기존 개인 profile로 같은 API를 읽는다. bounded 크기/정수/shape를 검증하고 Agent 조회 실패 시 부분 성공을 출력하지 않는다. 기존 Admin Overview와 Agent 상세도 같은 상태/이유/정밀 수치를 표시한다. 활성 목적에서15초 간격으로 재조회하고10초 deadline을 쓰며, hidden/pagehide·route/auth/Agent 변경에서 취소·이전 값 제거를 수행한다. UI는 free bytes나 online 상태로 실행 허가를 계산하지 않는다. 실제 Linux/browser 인수는 후속이다. 기존 metrics envelope·저장 schema·task signature·receipt를 바꾸지 않는다.
+
 ### Latest Metrics
 
 ```http
@@ -2334,6 +2380,7 @@ Authorization: Bearer <admin-token>
 
 ```json
 {
+  "report_id": "42",
   "agent_id": "agent-web-01",
   "checked_at_ms": 1710000000000,
   "agent_system_time_ms": 1710000000000,
@@ -2366,6 +2413,7 @@ Authorization: Bearer <admin-token>
 {
   "items": [
     {
+      "report_id": "42",
       "agent_id": "agent-web-01",
       "checked_at_ms": 1710000000000,
       "agent_system_time_ms": 1710000000000,

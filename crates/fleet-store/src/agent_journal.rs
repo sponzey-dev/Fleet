@@ -5,9 +5,13 @@ use fleet_application::delivery::{
     AgentExecutionRepository, AgentReportRepository, AppendReportOutcome, ExecutionAdmission,
     JournalError, JournalReport, PendingReport,
 };
+use fleet_application::storage_admission::NewWorkStorageCheck;
 use fleet_domain::delivery::{
     ExecutionPhase, ExecutionRecord, ExecutionSnapshot, JournalCapacity, JournalUsage, ReportClass,
     ReportDigest, ReportKey, TaskOutputStream, validate_report_ack,
+};
+use fleet_domain::secret_preparation::{
+    SECRET_MAX_CLEANUP_PARENT_BYTES, SECRET_MAX_CLEANUP_PARENTS, SensitiveFileCleanupParent,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -42,7 +46,7 @@ impl SqliteAgentJournal {
         let application: i64 = connection
             .pragma_query_value(None, "application_id", |row| row.get(0))
             .map_err(sql_error)?;
-        if !matches!(version, 0..=4) || (version != 0 && application != 0x464a4e4c) {
+        if !matches!(version, 0..=5) || (version != 0 && application != 0x464a4e4c) {
             return Err(JournalError::UnsupportedVersion);
         }
         if version == 0 {
@@ -134,6 +138,15 @@ impl SqliteAgentJournal {
                 )
                 .map_err(sql_error)?;
         }
+        if version < 5 {
+            transaction
+                .execute_batch(
+                    "CREATE TABLE sensitive_file_parents (
+                parent TEXT PRIMARY KEY NOT NULL CHECK(length(CAST(parent AS BLOB)) BETWEEN 1 AND 4096));
+                PRAGMA user_version=5;",
+                )
+                .map_err(sql_error)?;
+        }
         let integrity: String = transaction
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .map_err(sql_error)?;
@@ -161,11 +174,13 @@ impl SqliteAgentJournal {
     }
 }
 
-impl AgentExecutionRepository for SqliteAgentJournal {
-    fn admit_execution(
+impl SqliteAgentJournal {
+    fn admit_execution_with_floor_inner(
         &mut self,
         record: &ExecutionRecord,
         capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+        storage: Option<&dyn NewWorkStorageCheck>,
     ) -> Result<ExecutionAdmission, JournalError> {
         let snapshot = record.snapshot();
         self.validate_owner(&snapshot.final_report_key)?;
@@ -211,19 +226,36 @@ impl AgentExecutionRepository for SqliteAgentJournal {
         if busy {
             return Err(JournalError::ExecutionBusy);
         }
+        if let Some(storage) = storage {
+            storage
+                .check_new_work()
+                .map_err(JournalError::StoragePressure)?;
+        }
         capacity
-            .reserve_execution(
+            .reserve_execution_with_report_floor(
                 journal_usage(&transaction)?,
                 record.accounted_bytes(),
                 snapshot.final_max_bytes,
+                known_non_final,
             )
             .map_err(|_| JournalError::CapacityExceeded)?;
         transaction.execute("INSERT INTO executions(job,task,final_report,nonce_digest,envelope_digest,phase,admitted_at_ms,final_max_bytes,accounted_bytes,stdout_chunks,stderr_chunks) VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,0,0)", params![job, task, final_report, snapshot.nonce_digest.0.as_slice(), snapshot.envelope_digest.0.as_slice(), admitted_at_ms, final_max_bytes, accounted_bytes]).map_err(sql_error)?;
+        if let Some(storage) = storage {
+            storage
+                .check_new_work()
+                .map_err(JournalError::StoragePressure)?;
+        }
         transaction.commit().map_err(sql_error)?;
         Ok(ExecutionAdmission::New)
     }
+}
 
-    fn start_execution(&mut self, key: &ReportKey) -> Result<(), JournalError> {
+impl SqliteAgentJournal {
+    fn start_execution_inner(
+        &mut self,
+        key: &ReportKey,
+        storage: Option<&dyn NewWorkStorageCheck>,
+    ) -> Result<(), JournalError> {
         self.validate_owner(key)?;
         let [_, _, job, task, _] = key.parts();
         let transaction = self
@@ -238,14 +270,77 @@ impl AgentExecutionRepository for SqliteAgentJournal {
         record
             .record_start_intent()
             .map_err(|_| JournalError::InvalidExecutionTransition)?;
+        if let Some(storage) = storage {
+            storage
+                .check_new_work()
+                .map_err(JournalError::StoragePressure)?;
+        }
         transaction
             .execute(
                 "UPDATE executions SET phase=1 WHERE job=?1 AND task=?2",
                 params![job, task],
             )
             .map_err(sql_error)?;
+        if let Some(storage) = storage {
+            storage
+                .check_new_work()
+                .map_err(JournalError::StoragePressure)?;
+        }
         transaction.commit().map_err(sql_error)?;
         Ok(())
+    }
+}
+
+impl AgentExecutionRepository for SqliteAgentJournal {
+    fn find_execution(&self, key: &ReportKey) -> Result<Option<ExecutionRecord>, JournalError> {
+        self.validate_owner(key)?;
+        let [_, _, job, task, _] = key.parts();
+        let record = load_execution(&self.connection, &self.controller, &self.agent, job, task)?;
+        if record
+            .as_ref()
+            .is_some_and(|record| &record.snapshot().final_report_key != key)
+        {
+            return Err(JournalError::Conflict);
+        }
+        Ok(record)
+    }
+
+    fn admit_new_execution(
+        &mut self,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        self.admit_execution_with_floor_inner(record, capacity, known_non_final, Some(storage))
+    }
+
+    fn start_new_execution(
+        &mut self,
+        key: &ReportKey,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<(), JournalError> {
+        self.start_execution_inner(key, Some(storage))
+    }
+
+    fn admit_execution(
+        &mut self,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        self.admit_execution_with_floor_inner(record, capacity, JournalUsage::default(), None)
+    }
+    fn admit_execution_with_report_floor(
+        &mut self,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        self.admit_execution_with_floor_inner(record, capacity, known_non_final, None)
+    }
+
+    fn start_execution(&mut self, key: &ReportKey) -> Result<(), JournalError> {
+        self.start_execution_inner(key, None)
     }
 
     fn interrupted_execution(&self) -> Result<Option<ExecutionRecord>, JournalError> {
@@ -265,9 +360,100 @@ impl AgentExecutionRepository for SqliteAgentJournal {
             None => Ok(None),
         }
     }
+    fn register_sensitive_file_parent(
+        &mut self,
+        parent: &SensitiveFileCleanupParent,
+    ) -> Result<(), JournalError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sensitive_file_parents WHERE parent=?1)",
+                [parent.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !exists {
+            let count: i64 = transaction
+                .query_row("SELECT count(*) FROM sensitive_file_parents", [], |row| {
+                    row.get(0)
+                })
+                .map_err(sql_error)?;
+            if count >= SECRET_MAX_CLEANUP_PARENTS as i64 {
+                return Err(JournalError::CapacityExceeded);
+            }
+            transaction
+                .execute(
+                    "INSERT INTO sensitive_file_parents(parent) VALUES(?1)",
+                    [parent.as_str()],
+                )
+                .map_err(sql_error)?;
+        }
+        transaction.commit().map_err(sql_error)
+    }
+
+    fn pending_sensitive_file_parents(
+        &self,
+    ) -> Result<Vec<SensitiveFileCleanupParent>, JournalError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT parent FROM sensitive_file_parents ORDER BY parent LIMIT ?1")
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query([(SECRET_MAX_CLEANUP_PARENTS + 1) as i64])
+            .map_err(sql_error)?;
+        let mut parents = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if parents.len() >= SECRET_MAX_CLEANUP_PARENTS {
+                return Err(JournalError::Corrupt);
+            }
+            let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0).map_err(sql_error)? else {
+                return Err(JournalError::Corrupt);
+            };
+            if bytes.len() > SECRET_MAX_CLEANUP_PARENT_BYTES {
+                return Err(JournalError::Corrupt);
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| JournalError::Corrupt)?;
+            parents.push(SensitiveFileCleanupParent::new(text).map_err(|_| JournalError::Corrupt)?);
+        }
+        Ok(parents)
+    }
+
+    fn confirm_sensitive_file_cleanup(
+        &mut self,
+        parent: &SensitiveFileCleanupParent,
+    ) -> Result<bool, JournalError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let removed = transaction
+            .execute(
+                "DELETE FROM sensitive_file_parents WHERE parent=?1",
+                [parent.as_str()],
+            )
+            .map_err(sql_error)?;
+        transaction.commit().map_err(sql_error)?;
+        Ok(removed == 1)
+    }
 }
 
 impl AgentReportRepository for SqliteAgentJournal {
+    fn logical_usage(&self) -> Result<JournalUsage, JournalError> {
+        // Count at most one beyond the existing 4,096-row journal ceiling before
+        // summing accounting metadata. Oversized legacy/corrupt data stays intact.
+        let (reports, executions): (u64, u64) = self.connection.query_row(
+            "SELECT (SELECT count(*) FROM (SELECT 1 FROM reports LIMIT 4097)), (SELECT count(*) FROM (SELECT 1 FROM executions LIMIT 4097))",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(sql_error)?;
+        if reports > 4_096 || executions > 4_096 {
+            return Err(JournalError::CapacityExceeded);
+        }
+        journal_usage(&self.connection)
+    }
+
     fn append(
         &mut self,
         report: &JournalReport,
@@ -681,6 +867,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn logical_usage_reads_the_current_exclusive_owner_without_changing_reports() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        assert_eq!(
+            store.logical_usage().unwrap(),
+            JournalUsage {
+                reports: 0,
+                bytes: 0
+            }
+        );
+        let output = report();
+        store.append(&output, capacity()).unwrap();
+        let changes = store.connection.total_changes();
+        assert_eq!(
+            store.logical_usage().unwrap(),
+            JournalUsage {
+                reports: 1,
+                bytes: output.accounted_bytes()
+            }
+        );
+        assert_eq!(store.connection.total_changes(), changes);
+        let pending = store.pending(10, 10_000).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].report.body(), output.body());
+        store.acknowledge(&output.key, pending[0].digest).unwrap();
+        assert_eq!(
+            store.logical_usage().unwrap(),
+            JournalUsage {
+                reports: 0,
+                bytes: 0
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_legacy_logical_observation_is_bounded_and_never_trims_rows() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let tx = store.connection.transaction().unwrap();
+        for i in 0..4_097 {
+            tx.execute("INSERT INTO reports(job,task,report,class,body,digest,accounted_bytes) VALUES('legacy',?1,'output',0,x'78',?2,1)", params![i.to_string(), [0u8; 32].as_slice()]).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(store.logical_usage(), Err(JournalError::CapacityExceeded));
+        let count: u64 = store
+            .connection
+            .query_row("SELECT count(*) FROM reports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 4_097);
+    }
+
     fn report() -> JournalReport {
         JournalReport::new(
             ReportKey::new("controller", "agent", "job", "task", "report").unwrap(),
@@ -728,6 +966,555 @@ mod tests {
             stderr_chunks: 0,
         })
         .unwrap()
+    }
+
+    mod storage_guard_contract {
+        use super::*;
+        use fleet_application::storage_admission::{NewWorkStorageCheck, StorageAdmissionError};
+        use fleet_domain::storage_pressure::CapacityBlockReason;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Guard {
+            calls: AtomicUsize,
+            reject_at: usize,
+            reason: CapacityBlockReason,
+        }
+        impl NewWorkStorageCheck for Guard {
+            fn check_new_work(&self) -> Result<(), StorageAdmissionError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.reject_at {
+                    Err(StorageAdmissionError::new(self.reason))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        fn guard(reject_at: usize, reason: CapacityBlockReason) -> Guard {
+            Guard {
+                calls: AtomicUsize::new(0),
+                reject_at,
+                reason,
+            }
+        }
+
+        #[test]
+        fn agent_storage_guard_admission_and_start_refuse_before_effects_and_commit() {
+            for reason in [
+                CapacityBlockReason::LowSpace,
+                CapacityBlockReason::Unavailable,
+                CapacityBlockReason::Stale,
+            ] {
+                for reject_at in [1, 2] {
+                    let fixture = Fixture::new();
+                    let mut store = fixture.open();
+                    let record = execution("new-storage", 31);
+                    let before = store.logical_usage().unwrap();
+                    let denied = guard(reject_at, reason);
+                    assert_eq!(
+                        store.admit_new_execution(
+                            &record,
+                            capacity(),
+                            JournalUsage::default(),
+                            &denied
+                        ),
+                        Err(JournalError::StoragePressure(StorageAdmissionError::new(
+                            reason
+                        )))
+                    );
+                    assert_eq!(store.logical_usage().unwrap(), before);
+                    assert!(store.interrupted_execution().unwrap().is_none());
+                    assert!(store.pending(10, 10_000).unwrap().is_empty());
+                    assert_eq!(
+                        store
+                            .admit_new_execution(
+                                &record,
+                                capacity(),
+                                JournalUsage::default(),
+                                &guard(usize::MAX, reason)
+                            )
+                            .unwrap(),
+                        ExecutionAdmission::New
+                    );
+                    let original = store
+                        .interrupted_execution()
+                        .unwrap()
+                        .unwrap()
+                        .snapshot()
+                        .clone();
+                    let before = store.logical_usage().unwrap();
+                    let denied = guard(reject_at, reason);
+                    assert_eq!(
+                        store.start_new_execution(&original.final_report_key, &denied),
+                        Err(JournalError::StoragePressure(StorageAdmissionError::new(
+                            reason
+                        )))
+                    );
+                    assert_eq!(store.logical_usage().unwrap(), before);
+                    assert_eq!(
+                        store.interrupted_execution().unwrap().unwrap().snapshot(),
+                        &original
+                    );
+                    drop(store);
+                    assert_eq!(
+                        fixture
+                            .open()
+                            .interrupted_execution()
+                            .unwrap()
+                            .unwrap()
+                            .snapshot(),
+                        &original
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn agent_storage_guard_retains_known_report_floor_and_rejects_duplicate_start() {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let record = execution("floor-storage", 33);
+            let available = guard(usize::MAX, CapacityBlockReason::LowSpace);
+            assert_eq!(
+                store.admit_new_execution(
+                    &record,
+                    capacity(),
+                    JournalUsage {
+                        reports: 100,
+                        bytes: 1
+                    },
+                    &available
+                ),
+                Err(JournalError::CapacityExceeded)
+            );
+            assert!(store.interrupted_execution().unwrap().is_none());
+            store
+                .admit_new_execution(&record, capacity(), JournalUsage::default(), &available)
+                .unwrap();
+            store
+                .start_new_execution(&record.snapshot().final_report_key, &available)
+                .unwrap();
+            let before = store
+                .interrupted_execution()
+                .unwrap()
+                .unwrap()
+                .snapshot()
+                .clone();
+            let blocked = guard(1, CapacityBlockReason::LowSpace);
+            assert_eq!(
+                store.start_new_execution(&record.snapshot().final_report_key, &blocked),
+                Err(JournalError::InvalidExecutionTransition)
+            );
+            assert_eq!(blocked.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                store.interrupted_execution().unwrap().unwrap().snapshot(),
+                &before
+            );
+        }
+
+        #[test]
+        fn existing_execution_lookup_is_readonly_exact_and_released_only_by_final_receipt_cleanup()
+        {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let record = execution("lookup-storage", 35);
+            let key = &record.snapshot().final_report_key;
+            assert!(store.find_execution(key).unwrap().is_none());
+            store.admit_execution(&record, capacity()).unwrap();
+            assert_eq!(
+                store.find_execution(key).unwrap().unwrap().snapshot(),
+                record.snapshot()
+            );
+            store.start_execution(key).unwrap();
+            let started = store
+                .find_execution(key)
+                .unwrap()
+                .unwrap()
+                .snapshot()
+                .clone();
+            assert_eq!(started.phase, ExecutionPhase::StartIntent);
+            let final_report = JournalReport::new(
+                key.clone(),
+                ReportClass::FinalResult,
+                final_summary(0, 0, false),
+            )
+            .unwrap();
+            store.append(&final_report, capacity()).unwrap();
+            let committed = store
+                .find_execution(key)
+                .unwrap()
+                .unwrap()
+                .snapshot()
+                .clone();
+            assert_eq!(committed.phase, ExecutionPhase::ResultCommitted);
+            let before = store.pending(10, 10_000).unwrap();
+            let usage = store.logical_usage().unwrap();
+            assert_eq!(
+                store.find_execution(key).unwrap().unwrap().snapshot(),
+                &committed
+            );
+            assert_eq!(store.pending(10, 10_000).unwrap(), before);
+            assert_eq!(store.logical_usage().unwrap(), usage);
+            let wrong_report = ReportKey::new(
+                "controller",
+                "agent",
+                "job",
+                "lookup-storage",
+                "other-final",
+            )
+            .unwrap();
+            assert_eq!(
+                store.find_execution(&wrong_report),
+                Err(JournalError::Conflict)
+            );
+            let wrong_owner = ReportKey::new(
+                "other-controller",
+                "agent",
+                "job",
+                "lookup-storage",
+                "final",
+            )
+            .unwrap();
+            assert_eq!(
+                store.find_execution(&wrong_owner),
+                Err(JournalError::IdentityMismatch)
+            );
+            drop(store);
+            let mut store = fixture.open();
+            assert_eq!(
+                store.find_execution(key).unwrap().unwrap().snapshot(),
+                &committed
+            );
+            assert!(store.acknowledge(key, before[0].digest).unwrap());
+            assert!(store.pending(10, 10_000).unwrap().is_empty());
+            drop(store);
+            let reopened = fixture.open();
+            assert!(reopened.find_execution(key).unwrap().is_none());
+            assert!(reopened.pending(10, 10_000).unwrap().is_empty());
+        }
+
+        #[test]
+        fn agent_storage_guard_preserves_duplicate_live_and_committed_owners_and_report_bytes() {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let record = execution("owner-storage", 32);
+            let available = guard(usize::MAX, CapacityBlockReason::LowSpace);
+            assert_eq!(
+                store
+                    .admit_new_execution(&record, capacity(), JournalUsage::default(), &available)
+                    .unwrap(),
+                ExecutionAdmission::New
+            );
+            for started in [false, true] {
+                if started {
+                    store
+                        .start_new_execution(&record.snapshot().final_report_key, &available)
+                        .unwrap();
+                }
+                let before = store
+                    .interrupted_execution()
+                    .unwrap()
+                    .unwrap()
+                    .snapshot()
+                    .clone();
+                let blocked = guard(1, CapacityBlockReason::LowSpace);
+                assert_eq!(
+                    store
+                        .admit_new_execution(&record, capacity(), JournalUsage::default(), &blocked)
+                        .unwrap(),
+                    ExecutionAdmission::AlreadyRecorded
+                );
+                assert_eq!(blocked.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    store.interrupted_execution().unwrap().unwrap().snapshot(),
+                    &before
+                );
+                let other = execution("other-storage", 34);
+                assert_eq!(
+                    store.admit_new_execution(
+                        &other,
+                        capacity(),
+                        JournalUsage::default(),
+                        &blocked
+                    ),
+                    Err(JournalError::ExecutionBusy)
+                );
+                assert_eq!(blocked.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    store.interrupted_execution().unwrap().unwrap().snapshot(),
+                    &before
+                );
+            }
+            let final_report = JournalReport::new(
+                record.snapshot().final_report_key.clone(),
+                ReportClass::FinalResult,
+                final_summary(0, 0, false),
+            )
+            .unwrap();
+            store.append(&final_report, capacity()).unwrap();
+            let before = store.pending(10, 10_000).unwrap();
+            let usage = store.logical_usage().unwrap();
+            let blocked = guard(1, CapacityBlockReason::Unavailable);
+            assert_eq!(
+                store
+                    .admit_new_execution(&record, capacity(), JournalUsage::default(), &blocked)
+                    .unwrap(),
+                ExecutionAdmission::AlreadyRecorded
+            );
+            assert_eq!(blocked.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.pending(10, 10_000).unwrap(), before);
+            assert_eq!(store.logical_usage().unwrap(), usage);
+            assert!(store.interrupted_execution().unwrap().is_none());
+            assert_eq!(
+                store.start_new_execution(&record.snapshot().final_report_key, &blocked),
+                Err(JournalError::InvalidExecutionTransition)
+            );
+            assert_eq!(blocked.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.pending(10, 10_000).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn v4_artifact_final_bytes_survive_repeated_migration_and_preupgrade_backup_reopen() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let execution = execution("retained-artifact", 1);
+        store.admit_execution(&execution, capacity()).unwrap();
+        store
+            .start_execution(&execution.snapshot().final_report_key)
+            .unwrap();
+        let bytes = b"public".to_vec();
+        let body=serde_json::to_vec(&serde_json::json!({"exit_code":0,"status":"succeeded","reason":"","output":{"stdout_chunks":0,"stderr_chunks":0,"truncated":false},"artifacts":[{"artifact_id":"stable-artifact-before-migration","step_id":"config:template","destination":"/owned-only/config","checksum_sha256":format!("{:x}",Sha256::digest(&bytes)),"size_bytes":bytes.len(),"retention_class":"rendered_template","content_bytes":bytes}]})).unwrap();
+        let report = JournalReport::new(
+            execution.snapshot().final_report_key.clone(),
+            ReportClass::FinalResult,
+            body,
+        )
+        .unwrap();
+        store.append(&report, capacity()).unwrap();
+        let before = store.pending(16, 10_000).unwrap();
+        assert_eq!(before.len(), 1);
+        // v4 already held opaque FinalResult bytes; this fixture tests data
+        // preservation, not a legacy live artifact producer or wire fallback.
+        store
+            .connection
+            .execute_batch("DROP TABLE sensitive_file_parents; PRAGMA user_version=4;")
+            .unwrap();
+        drop(store);
+        let backup = fixture.0.join("stopped-v4-backup.sqlite3");
+        std::fs::copy(fixture.path(), &backup).unwrap();
+        assert_eq!(
+            std::fs::read(fixture.path()).unwrap(),
+            std::fs::read(&backup).unwrap()
+        );
+        for _ in 0..2 {
+            let mut reopened = fixture.open();
+            assert_eq!(
+                reopened
+                    .connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            assert_eq!(reopened.pending(16, 10_000).unwrap(), before);
+            assert!(reopened.interrupted_execution().unwrap().is_none());
+            assert_eq!(
+                reopened.admit_execution(&execution, capacity()).unwrap(),
+                ExecutionAdmission::AlreadyRecorded
+            );
+        }
+        let previous = Connection::open(&backup).unwrap();
+        assert_eq!(
+            previous
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        drop(previous);
+        let restored = SqliteAgentJournal::open(&backup, "controller", "agent").unwrap();
+        assert_eq!(restored.pending(16, 10_000).unwrap(), before);
+    }
+
+    #[test]
+    fn v4_cleanup_migration_preserves_started_execution_and_exact_reports() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let original = report();
+        store.append(&original, capacity()).unwrap();
+        let record = execution("interrupted-private-task", 42);
+        assert_eq!(
+            store.admit_execution(&record, capacity()).unwrap(),
+            ExecutionAdmission::New
+        );
+        store
+            .start_execution(&record.snapshot().final_report_key)
+            .unwrap();
+        let started: ExecutionSnapshot = store
+            .interrupted_execution()
+            .unwrap()
+            .unwrap()
+            .snapshot()
+            .clone();
+        let digest = store.pending(16, 10000).unwrap()[0].digest;
+        store
+            .connection
+            .execute_batch("DROP TABLE sensitive_file_parents; PRAGMA user_version=4;")
+            .unwrap();
+        drop(store);
+        let backup = fixture.0.join("before-upgrade.sqlite3");
+        std::fs::copy(fixture.path(), &backup).unwrap();
+        for _ in 0..2 {
+            let mut store = fixture.open();
+            assert_eq!(
+                store
+                    .connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            let reports = store.pending(16, 10000).unwrap();
+            assert_eq!(reports[0].report, original);
+            assert_eq!(reports[0].digest, digest);
+            assert_eq!(
+                store.interrupted_execution().unwrap().unwrap().snapshot(),
+                &started
+            );
+            assert_eq!(
+                store.admit_execution(&record, capacity()).unwrap(),
+                ExecutionAdmission::AlreadyRecorded
+            );
+            assert!(store.pending_sensitive_file_parents().unwrap().is_empty());
+        }
+        // Rehearse reopening a stopped pre-upgrade backup: migration preserves uncertainty,
+        // and admission cannot turn its started task into a new execution grant.
+        let mut restored = SqliteAgentJournal::open(&backup, "controller", "agent").unwrap();
+        assert_eq!(restored.pending(16, 10000).unwrap()[0].report, original);
+        assert_eq!(
+            restored
+                .interrupted_execution()
+                .unwrap()
+                .unwrap()
+                .interrupted_after_owner_exit()
+                .unwrap()
+                .reason_code(),
+            "execution_outcome_unknown"
+        );
+        assert_eq!(
+            restored.admit_execution(&record, capacity()).unwrap(),
+            ExecutionAdmission::AlreadyRecorded
+        );
+    }
+
+    #[test]
+    fn cleanup_ledger_write_failures_and_corrupt_paths_are_fail_closed() {
+        use fleet_domain::secret_preparation::SensitiveFileCleanupParent;
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let parent = SensitiveFileCleanupParent::new("/tmp/owned-parent").unwrap();
+        store.connection.execute_batch("CREATE TRIGGER fail_parent_insert BEFORE INSERT ON sensitive_file_parents BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
+        assert!(store.register_sensitive_file_parent(&parent).is_err());
+        assert!(store.pending_sensitive_file_parents().unwrap().is_empty());
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_parent_insert;")
+            .unwrap();
+        store.register_sensitive_file_parent(&parent).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER fail_parent_delete BEFORE DELETE ON sensitive_file_parents BEGIN SELECT RAISE(ABORT, 'synthetic'); END;").unwrap();
+        assert!(store.confirm_sensitive_file_cleanup(&parent).is_err());
+        assert_eq!(
+            store.pending_sensitive_file_parents().unwrap(),
+            vec![parent]
+        );
+        store.connection.execute_batch("DROP TRIGGER fail_parent_delete; DELETE FROM sensitive_file_parents; PRAGMA ignore_check_constraints=ON;").unwrap();
+        for invalid in [
+            "relative-parent".to_owned(),
+            format!("/{}", "x".repeat(4096)),
+        ] {
+            store
+                .connection
+                .execute(
+                    "INSERT INTO sensitive_file_parents(parent) VALUES(?1)",
+                    [&invalid],
+                )
+                .unwrap();
+            assert_eq!(
+                store.pending_sensitive_file_parents(),
+                Err(JournalError::Corrupt)
+            );
+            store
+                .connection
+                .execute("DELETE FROM sensitive_file_parents", [])
+                .unwrap();
+        }
+        for i in 0..65 {
+            store
+                .connection
+                .execute(
+                    "INSERT INTO sensitive_file_parents(parent) VALUES(?1)",
+                    [format!("/tmp/p-{i}")],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.pending_sensitive_file_parents(),
+            Err(JournalError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn private_file_cleanup_ledger_is_bounded_idempotent_and_durable() {
+        use fleet_domain::secret_preparation::{
+            SECRET_MAX_CLEANUP_PARENTS, SensitiveFileCleanupParent,
+        };
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let first = SensitiveFileCleanupParent::new("/tmp/owned-first").unwrap();
+        store
+            .register_sensitive_file_parent(&first)
+            .expect("durable parent registration before staging");
+        for i in 1..SECRET_MAX_CLEANUP_PARENTS {
+            store
+                .register_sensitive_file_parent(
+                    &SensitiveFileCleanupParent::new(format!("/tmp/owned-{i}")).unwrap(),
+                )
+                .unwrap();
+        }
+        store.register_sensitive_file_parent(&first).unwrap();
+        assert_eq!(
+            store.register_sensitive_file_parent(
+                &SensitiveFileCleanupParent::new("/tmp/over-limit").unwrap()
+            ),
+            Err(JournalError::CapacityExceeded)
+        );
+        drop(store);
+        let mut store = fixture.open();
+        assert_eq!(
+            store.pending_sensitive_file_parents().unwrap().len(),
+            SECRET_MAX_CLEANUP_PARENTS
+        );
+        assert!(store.confirm_sensitive_file_cleanup(&first).unwrap());
+        assert!(!store.confirm_sensitive_file_cleanup(&first).unwrap());
+        assert_eq!(
+            store.pending_sensitive_file_parents().unwrap().len(),
+            SECRET_MAX_CLEANUP_PARENTS - 1
+        );
+        assert!(store.pending(16, 10000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn current_journal_has_private_file_cleanup_ledger() {
+        let fixture = Fixture::new();
+        let store = SqliteAgentJournal::open(&fixture.path(), "controller", "agent").unwrap();
+        let version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        let rows: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM sensitive_file_parents", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]
@@ -1070,7 +1857,7 @@ mod tests {
                     .connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                4
+                5
             );
             assert_eq!(store.pending(16, 10_000).unwrap()[0].report, original);
             assert!(store.interrupted_execution().unwrap().is_none());
@@ -1129,7 +1916,7 @@ mod tests {
                     .connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                4
+                5
             );
             assert_eq!(store.pending(16, 10_000).unwrap()[0].report, existing);
             assert_eq!(
@@ -1358,34 +2145,157 @@ mod tests {
         let _reopened = fixture.open();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn newer_schema_is_rejected_without_resetting_reports() {
+    fn storage_observation_preserves_cross_process_sqlite_lock() {
+        use crate::storage_observation::{FilesystemStorageObserver, StoragePaths};
+        use fleet_application::storage_observation::{StorageCapacityPort, StorageUsagePort};
+
         let fixture = Fixture::new();
         let mut store = fixture.open();
         store.append(&report(), capacity()).unwrap();
-        store
-            .connection
-            .pragma_update(None, "user_version", 99)
-            .unwrap();
-        drop(store);
-        assert!(matches!(
-            SqliteAgentJournal::open(&fixture.path(), "controller", "agent"),
-            Err(JournalError::UnsupportedVersion)
+        assert_external_journal_read(&fixture, false, "before observation");
+        let observer = FilesystemStorageObserver::new(StoragePaths::agent(
+            fixture.path(),
+            fixture.0.join("task_nonces.log"),
         ));
-        let connection = Connection::open(fixture.path()).unwrap();
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM reports", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
+        let capacity = observer.observe_capacity();
+        assert!(
+            capacity
+                .locations
+                .iter()
+                .all(|location| location.volume.is_ok())
         );
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            99
+        let usage = observer.observe_usage();
+        assert!(
+            usage
+                .components
+                .iter()
+                .all(|component| component.measurement.is_ok())
         );
+        assert_external_journal_read(&fixture, false, "after observation");
+        assert_eq!(store.pending(16, 10_000).unwrap()[0].report, report());
+        drop(store);
+        assert_external_journal_read(&fixture, true, "after owner shutdown");
+        assert_eq!(
+            fixture.open().pending(16, 10_000).unwrap()[0].report,
+            report()
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_external_journal_read(fixture: &Fixture, allowed: bool, stage: &str) {
+        use std::process::{Child, Command, Stdio};
+        struct ChildOwner(Child);
+        impl Drop for ChildOwner {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildOwner(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    if allowed {
+                        "agent_journal::tests::journal_external_reader_allowed_child"
+                    } else {
+                        "agent_journal::tests::journal_external_reader_locked_child"
+                    },
+                    "--ignored",
+                ])
+                .current_dir(&fixture.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "external SQLite lock assertion failed {stage}"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader deadline {stage}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_external_journal_access(allowed: bool) {
+        let path = std::env::current_dir().unwrap().join("journal.sqlite3");
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        connection.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let result = connection.query_row("SELECT count(*) FROM reports", [], |row| {
+            row.get::<_, u64>(0)
+        });
+        if allowed {
+            assert_eq!(result.unwrap(), 1);
+        } else {
+            assert!(
+                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture invoked by storage_observation_preserves_cross_process_sqlite_lock"]
+    fn journal_external_reader_locked_child() {
+        assert_external_journal_access(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture invoked by storage_observation_preserves_cross_process_sqlite_lock"]
+    fn journal_external_reader_allowed_child() {
+        assert_external_journal_access(true);
+    }
+
+    #[test]
+    fn newer_schema_is_rejected_without_resetting_reports() {
+        for version in [6, 99] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let original = report();
+            store.append(&original, capacity()).unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(store);
+            assert!(matches!(
+                SqliteAgentJournal::open(&fixture.path(), "controller", "agent"),
+                Err(JournalError::UnsupportedVersion)
+            ));
+            let connection = Connection::open(fixture.path()).unwrap();
+            assert_eq!(
+                connection
+                    .query_row("SELECT count(*) FROM reports", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let body: Vec<u8> = connection
+                .query_row("SELECT body FROM reports", [], |row| row.get(0))
+                .unwrap();
+            assert!(body == original.body());
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+        }
     }
 
     #[test]
@@ -1408,6 +2318,150 @@ mod tests {
             .execute("UPDATE reports SET body=?1", [b"corrupt".to_vec()])
             .unwrap();
         assert_eq!(store.pending(16, 10_000), Err(JournalError::Corrupt));
+    }
+
+    fn limit_owned_engine_to_current_pages(store: &SqliteAgentJournal) -> i64 {
+        store
+            .connection
+            .execute_batch("CREATE TABLE owned_full_probe(payload BLOB NOT NULL);")
+            .unwrap();
+        let pages: i64 = store
+            .connection
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        store
+            .connection
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        let error = store
+            .connection
+            .execute("INSERT INTO owned_full_probe VALUES(zeroblob(1048576))", [])
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull),
+            "actual owned SQLite engine must produce SQLITE_FULL"
+        );
+        pages
+    }
+
+    #[test]
+    fn sqlite_full_during_admission_rolls_back_execution_and_preserves_existing_reports() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let original = report();
+        store.append(&original, capacity()).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER owned_admission_full BEFORE INSERT ON executions BEGIN INSERT INTO owned_full_probe VALUES(zeroblob(1048576)); END;").unwrap();
+        limit_owned_engine_to_current_pages(&store);
+        assert_eq!(
+            store.admit_execution(&execution("unstarted-full", 1), capacity()),
+            Err(JournalError::Unavailable)
+        );
+        struct Allow;
+        impl fleet_application::storage_admission::NewWorkStorageCheck for Allow {
+            fn check_new_work(
+                &self,
+            ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError>
+            {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            store.admit_new_execution(
+                &execution("guarded-unstarted-full", 2),
+                capacity(),
+                JournalUsage {
+                    reports: 0,
+                    bytes: 0
+                },
+                &Allow
+            ),
+            Err(JournalError::Unavailable)
+        );
+        assert!(store.interrupted_execution().unwrap().is_none());
+        assert_eq!(store.pending(16, 10_000).unwrap()[0].report, original);
+        drop(store);
+        assert_eq!(
+            fixture.open().pending(16, 10_000).unwrap()[0].report,
+            original
+        );
+    }
+
+    #[test]
+    fn sqlite_full_during_artifact_final_preserves_start_prefix_and_allows_unknown_recovery() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let limits = JournalCapacity::new(
+            JournalUsage {
+                reports: 100,
+                bytes: 8 * 1024 * 1024,
+            },
+            JournalUsage {
+                reports: 4,
+                bytes: 4 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let mut snapshot = execution("artifact-full", 1).snapshot().clone();
+        snapshot.final_max_bytes = 4 * 1024 * 1024;
+        let execution = ExecutionRecord::restore(snapshot).unwrap();
+        store.admit_execution(&execution, limits).unwrap();
+        store
+            .start_execution(&execution.snapshot().final_report_key)
+            .unwrap();
+        let prefix = JournalReport::new(
+            ReportKey::new(
+                "controller",
+                "agent",
+                "job",
+                "artifact-full",
+                "output-stdout-00000000000000000000",
+            )
+            .unwrap(),
+            ReportClass::Output,
+            br#"{"stream":"stdout","sequence":0,"data":"committed prefix"}"#.to_vec(),
+        )
+        .unwrap();
+        store.append(&prefix, limits).unwrap();
+        let before = store.pending(16, 10_000).unwrap();
+        let bytes = vec![b'x'; 256 * 1024];
+        let body=serde_json::to_vec(&serde_json::json!({"exit_code":0,"status":"succeeded","reason":"","output":{"stdout_chunks":1,"stderr_chunks":0,"truncated":false},"artifacts":[{"artifact_id":"artifact-full","step_id":"config:template","destination":"/owned-test/file","checksum_sha256":format!("{:x}",Sha256::digest(&bytes)),"size_bytes":bytes.len(),"retention_class":"rendered_template","content_bytes":bytes}]})).unwrap();
+        let final_report = JournalReport::new(
+            execution.snapshot().final_report_key.clone(),
+            ReportClass::FinalResult,
+            body,
+        )
+        .unwrap();
+        assert!(final_report.accounted_bytes() <= execution.snapshot().final_max_bytes);
+        let pages = limit_owned_engine_to_current_pages(&store);
+        assert_eq!(
+            store.append(&final_report, limits),
+            Err(JournalError::Unavailable)
+        );
+        assert_eq!(store.pending(16, 10_000).unwrap(), before);
+        let interrupted = store.interrupted_execution().unwrap().unwrap();
+        assert_eq!(interrupted.snapshot().phase, ExecutionPhase::StartIntent);
+        assert_eq!(interrupted.snapshot().stdout_chunks, 1);
+        assert_eq!(
+            interrupted
+                .interrupted_after_owner_exit()
+                .unwrap()
+                .reason_code(),
+            "execution_outcome_unknown"
+        );
+        store
+            .connection
+            .pragma_update(None, "max_page_count", pages + 1024)
+            .unwrap();
+        let unknown=JournalReport::new(execution.snapshot().final_report_key.clone(),ReportClass::FinalResult,serde_json::to_vec(&serde_json::json!({"exit_code":-1,"status":"failed","reason":"execution_outcome_unknown","artifacts":[],"output":{"stdout_chunks":1,"stderr_chunks":0,"truncated":true}})).unwrap()).unwrap();
+        store.append(&unknown, limits).unwrap();
+        assert!(store.interrupted_execution().unwrap().is_none());
+        drop(store);
+        let reopened = fixture.open();
+        let pending = reopened.pending(16, 10_000).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], before[0]);
+        assert_eq!(pending[1].report, unknown);
     }
 
     #[test]

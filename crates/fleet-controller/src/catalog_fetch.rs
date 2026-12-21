@@ -976,13 +976,14 @@ mod tests {
             stream.read_exact(&mut payload).unwrap();
             payload_sender.send(payload).unwrap();
         });
+        let deadline = Instant::now() + Duration::from_secs(8);
         let proxy = PinnedHttpsProxy::start(
             "catalog.example",
             target_port,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             // The fixture deadline includes thread scheduling under parallel
             // tests; production uses its caller-supplied deadline unchanged.
-            Instant::now() + Duration::from_secs(8),
+            deadline,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
@@ -995,7 +996,7 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        assert!(read_proxy_response(&mut client).starts_with("HTTP/1.1 200"));
+        assert!(read_proxy_response(&mut client, deadline).starts_with("HTTP/1.1 200"));
         client.write_all(b"payload").unwrap();
         assert_eq!(
             payload_receiver
@@ -1013,11 +1014,12 @@ mod tests {
         let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         upstream_listener.set_nonblocking(true).unwrap();
         let target_port = upstream_listener.local_addr().unwrap().port();
+        let deadline = Instant::now() + Duration::from_secs(8);
         let proxy = PinnedHttpsProxy::start(
             "catalog.example",
             target_port,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            Instant::now() + Duration::from_secs(8),
+            deadline,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
@@ -1025,7 +1027,7 @@ mod tests {
         client
             .write_all(b"CONNECT metadata.example:443 HTTP/1.1\r\nHost: metadata.example\r\n\r\n")
             .unwrap();
-        assert!(read_proxy_response(&mut client).starts_with("HTTP/1.1 403"));
+        assert!(read_proxy_response(&mut client, deadline).starts_with("HTTP/1.1 403"));
         drop(client);
         drop(proxy);
         assert!(
@@ -1037,15 +1039,13 @@ mod tests {
     fn pinned_https_proxy_closes_a_stalled_tunnel_at_the_hard_deadline() {
         let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let target_port = upstream_listener.local_addr().unwrap().port();
-        let upstream = std::thread::spawn(move || {
-            let (_stream, _) = upstream_listener.accept().unwrap();
-            std::thread::sleep(Duration::from_secs(9));
-        });
+        upstream_listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
         let proxy = PinnedHttpsProxy::start(
             "catalog.example",
             target_port,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            Instant::now() + Duration::from_secs(8),
+            deadline,
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
@@ -1056,15 +1056,19 @@ mod tests {
                     .as_bytes(),
             )
             .unwrap();
-        assert!(read_proxy_response(&mut client).starts_with("HTTP/1.1 200"));
+        assert!(read_proxy_response(&mut client, deadline).starts_with("HTTP/1.1 200"));
+        // A 200 response follows upstream connect. Keep that socket open until
+        // EOF so the peer cannot accidentally satisfy the deadline assertion.
+        let (_upstream, _) = upstream_listener.accept().unwrap();
+        let cutoff = deadline + Duration::from_secs(1);
         client
-            .set_read_timeout(Some(Duration::from_secs(9)))
+            .set_read_timeout(Some(cutoff.saturating_duration_since(Instant::now())))
             .unwrap();
         let mut byte = [0_u8; 1];
         assert_eq!(client.read(&mut byte).unwrap(), 0);
-        drop(client);
-        drop(proxy);
-        upstream.join().unwrap();
+        let closed = Instant::now();
+        assert!(closed >= deadline, "tunnel closed before its deadline");
+        assert!(closed <= cutoff, "tunnel outlived its shutdown allowance");
     }
 
     #[test]
@@ -1079,11 +1083,12 @@ mod tests {
             let _ = release_receiver.recv();
         });
         let cancellation = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(15);
         let proxy = PinnedHttpsProxy::start(
             "catalog.example",
             target_port,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            Instant::now() + Duration::from_secs(15),
+            deadline,
             Arc::clone(&cancellation),
         )
         .unwrap();
@@ -1094,7 +1099,7 @@ mod tests {
                     .as_bytes(),
             )
             .unwrap();
-        assert!(read_proxy_response(&mut client).starts_with("HTTP/1.1 200"));
+        assert!(read_proxy_response(&mut client, deadline).starts_with("HTTP/1.1 200"));
         connection_receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
@@ -1168,12 +1173,12 @@ mod tests {
         assert!(!result.documents.is_empty());
     }
 
-    fn read_proxy_response(stream: &mut TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+    fn read_proxy_response(stream: &mut TcpStream, deadline: Instant) -> String {
         let mut response = Vec::new();
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "CONNECT response deadline elapsed");
+            stream.set_read_timeout(Some(remaining)).unwrap();
             let mut byte = [0_u8; 1];
             stream.read_exact(&mut byte).unwrap();
             response.push(byte[0]);

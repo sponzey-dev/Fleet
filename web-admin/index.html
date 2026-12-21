@@ -100,6 +100,7 @@
       <section id="admin-workspace" class="layout">
         <article class="panel overview-panel" data-route="overview" data-route-focus="overview" tabindex="-1">
           <div id="overview-summary" class="overview-summary empty">Authenticate to load the current fleet summary.</div>
+          <div id="controller-storage" class="storage-host"></div>
         </article>
 
         <article class="panel agents-panel" data-route="agents" data-route-focus="agents" tabindex="-1">
@@ -107,11 +108,25 @@
             <h2>Agents</h2>
             <div class="panel-actions">
               <span id="agent-count" class="muted">0 known</span>
-              <button id="revoke-agent-key" type="button" disabled>Revoke Agent</button>
             </div>
           </div>
+          <div class="form-field list-filter">
+            <label for="agent-filter">Search by Agent name or ID</label>
+            <input id="agent-filter" type="search" autocomplete="off" spellcheck="false" disabled />
+          </div>
+          <p id="agent-filter-status" class="muted list-filter-status" role="status"></p>
           <div id="agents-list" class="list empty">No data loaded.</div>
           <div id="agent-detail" class="detail-panel empty">Select an agent.</div>
+          <dialog id="agent-revoke-dialog" class="admin-dialog" aria-labelledby="agent-revoke-title" aria-describedby="agent-revoke-target agent-revoke-impact">
+            <h2 id="agent-revoke-title">Revoke this Agent key?</h2>
+            <p id="agent-revoke-target"></p>
+            <p id="agent-revoke-impact">This disables the current key and disconnects any active session.</p>
+            <div class="button-row">
+              <button id="cancel-agent-revoke" type="button" class="account-secondary" autofocus>Cancel</button>
+              <button id="confirm-agent-revoke" type="button" class="agent-revoke-button">Revoke Agent key</button>
+            </div>
+          </dialog>
+          <div id="agent-storage" class="storage-host" hidden></div>
         </article>
 
 
@@ -206,6 +221,7 @@
           </form>
           <div id="staged-trust-bundle-result" class="table-view empty">No staged rollout result.</div>
         </article>
+        </section>
 
         <article class="panel" data-route="agents">
           <div class="panel-heading">
@@ -245,8 +261,6 @@
           <div id="drift-history" class="list compact-list empty">Select an agent.</div>
         </article>
 
-        </section>
-
         <article class="panel job-panel" data-route="run" data-route-focus="run" tabindex="-1">
           <div class="panel-heading">
             <h2>Run</h2>
@@ -258,15 +272,43 @@
               <input id="command-program" name="program" autocomplete="off" value="uptime" />
             </div>
             <div class="form-field">
-              <label for="command-args">Arguments</label>
-              <input id="command-args" name="args" autocomplete="off" placeholder="-a" />
+              <label for="command-target-mode">Target method</label>
+              <select id="command-target-mode" name="target-mode">
+                <option value="agent">One Agent</option>
+                <option value="selector">Label selector</option>
+              </select>
             </div>
-            <div class="form-field">
+            <div id="command-agent-field" class="form-field">
+              <label for="command-agent">Agent</label>
+              <select id="command-agent" name="agent" aria-describedby="command-agent-summary">
+                <option value="">Choose an Agent</option>
+              </select>
+            </div>
+            <div id="command-selector-field" class="form-field" hidden>
               <label for="command-selector">Target selector</label>
               <input id="command-selector" name="selector" autocomplete="off" placeholder="role=web" />
             </div>
-            <button id="preview-command-targets" type="button">Preview targets</button>
-            <div id="command-target-preview" class="target-preview empty">No selector preview.</div>
+            <button id="preview-command-targets" type="button" hidden>Preview targets</button>
+            <div id="command-target-preview" class="target-preview empty" hidden>No selector preview.</div>
+            <p id="command-agent-summary" class="muted" role="status">Choose an Agent to run the command.</p>
+            <div class="command-arguments">
+              <div class="form-field">
+                <label for="command-args-mode">Argument format</label>
+                <select id="command-args-mode" name="args-mode">
+                  <option value="words">Space-separated</option>
+                  <option value="separate">One field per argument</option>
+                </select>
+              </div>
+              <div id="command-args-simple" class="form-field">
+                <label for="command-args">Arguments</label>
+                <input id="command-args" name="args" autocomplete="off" placeholder="-a" />
+              </div>
+              <div id="command-args-separate" hidden>
+                <p class="muted" id="command-args-help">Use one field per argument. A blank field sends an empty argument.</p>
+                <div id="command-argument-fields"></div>
+                <button id="add-command-argument" type="button">Add argument</button>
+              </div>
+            </div>
             <label class="checkbox-row">
               <input name="confirm-risk" type="checkbox" />
               <span>Confirm high-risk execution</span>
@@ -324,9 +366,26 @@ steps:
   - id: collect-facts
     facts.collect:
 </textarea></div>
-            <div class="form-field"><label for="runbook-selector">Target selector</label><input id="runbook-selector" name="selector" autocomplete="off" placeholder="role=web" /></div>
-            <button id="preview-runbook-targets" type="button">Preview targets</button>
-            <div id="runbook-target-preview" class="target-preview empty">No selector preview.</div>
+            <div class="form-field">
+              <label for="runbook-target-mode">Target method</label>
+              <select id="runbook-target-mode" name="target-mode">
+                <option value="agent">One Agent</option>
+                <option value="selector">Label selector</option>
+              </select>
+            </div>
+            <div id="runbook-agent-field" class="form-field">
+              <label for="runbook-agent">Agent</label>
+              <select id="runbook-agent" name="agent" aria-describedby="runbook-agent-summary">
+                <option value="">Choose an Agent</option>
+              </select>
+            </div>
+            <div id="runbook-selector-field" class="form-field" hidden>
+              <label for="runbook-selector">Target selector</label>
+              <input id="runbook-selector" name="selector" autocomplete="off" placeholder="role=web" />
+            </div>
+            <button id="preview-runbook-targets" type="button" hidden>Preview targets</button>
+            <div id="runbook-target-preview" class="target-preview empty" hidden>No selector preview.</div>
+            <p id="runbook-agent-summary" class="muted" role="status">Choose an Agent to run the Runbook.</p>
             <label class="checkbox-row">
               <input name="confirm-risk" type="checkbox" />
               <span>Confirm runbook execution</span>
@@ -338,7 +397,7 @@ steps:
           <pre id="runbook-result" class="snapshot output-viewer">Create a runbook job to view status here.</pre>
         </article>
 
-        <article class="panel job-panel job-result-panel" data-route="run runbooks" aria-labelledby="job-result-title">
+        <article id="selected-job" class="panel job-panel job-result-panel" data-route="run runbooks" tabindex="-1" aria-labelledby="job-result-title">
           <div class="panel-heading">
             <h2 id="job-result-title">Selected job</h2>
             <span class="muted">Server results · observation does not cancel execution</span>
@@ -349,9 +408,11 @@ steps:
               <p id="job-observation-status" role="status" aria-live="polite" aria-atomic="true">Select a job to observe.</p>
               <p id="job-last-updated" class="muted">Last successful update: Not yet.</p>
             </div>
+            <button id="view-job-audit" type="button" hidden>View job audit</button>
             <button id="pause-job-observation" type="button" aria-controls="job-output" disabled>Pause observation</button>
             <button id="resume-job-observation" type="button" aria-controls="job-output" disabled>Resume observation</button>
           </div>
+          <div id="job-command-details" class="job-command-details" role="region" aria-label="Stored command" hidden></div>
           <div id="job-targets" class="table-view empty" tabindex="0" role="region" aria-label="Selected job assignments">Run a command or select a job.</div>
           <div id="job-artifacts" class="artifact-list empty">No rendered artifacts.</div>
           <div class="job-output-controls" aria-label="Stored output navigation">
@@ -418,7 +479,7 @@ steps:
             <p class="muted">Status reads stop after three minutes. A stopped observation does not stop the Controller operation. Sync never activates or executes a revision.</p>
           </section>
           </details>
-          <dialog id="catalog-activation-dialog" aria-labelledby="catalog-activation-title" aria-describedby="catalog-activation-details">
+          <dialog id="catalog-activation-dialog" class="admin-dialog" aria-labelledby="catalog-activation-title" aria-describedby="catalog-activation-details">
             <h2 id="catalog-activation-title">Activate this ready revision?</h2>
             <p id="catalog-activation-details"></p>
             <div class="button-row"><button id="cancel-catalog-activation" type="button" autofocus>Cancel</button><button id="confirm-catalog-activation" type="button">Activate exact revision</button></div>
@@ -430,6 +491,11 @@ steps:
             <h2>Jobs</h2>
             <span class="muted">History snapshot. Refresh to update; select a job for its current result.</span>
           </div>
+          <div class="form-field list-filter">
+            <label for="job-id-filter">Filter by Job ID</label>
+            <input id="job-id-filter" type="search" autocomplete="off" spellcheck="false" />
+          </div>
+          <p id="job-filter-status" class="muted list-filter-status" role="status"></p>
           <div id="jobs-list" class="list empty">No jobs loaded.</div>
         </article>
 
@@ -452,6 +518,7 @@ spec:
             <button type="submit">Save policy</button>
           </form>
           <div id="policies-list" class="list empty">No policies loaded.</div>
+          <p id="policy-target" class="muted" role="status">Choose an Agent and a policy.</p>
           <div class="policy-actions">
             <button id="assign-policy" type="button" disabled>Assign selected policy</button>
             <div class="form-field"><label for="policy-schedule-interval">Drift interval seconds</label><input id="policy-schedule-interval" type="number" min="1" value="300" /></div>
@@ -468,17 +535,21 @@ spec:
           <div id="agent-logs" class="list compact-list empty">Select an agent.</div>
         </article>
 
-        <article class="panel audit-panel" data-route="audit" data-route-focus="audit" tabindex="-1">
+        <article class="panel audit-panel" data-route="audit" data-route-focus="audit" tabindex="-1" aria-labelledby="audit-title">
           <div class="panel-heading">
-            <h2>Audit</h2>
+            <h2 id="audit-title">Audit</h2>
             <span class="muted">Product events are minimal; field debug belongs in logs.</span>
           </div>
+          <p id="audit-job-scope" hidden></p>
           <div class="panel-actions">
-            <label for="audit-category">Category</label>
-            <select id="audit-category"><option value="">All</option><option value="agent">Agent</option><option value="enrollment">Enrollment</option><option value="job">Job</option><option value="approval">Approval</option><option value="drift">Drift</option><option value="policy">Policy</option><option value="security">Security</option></select>
+            <div id="audit-category-filter">
+              <label for="audit-category">Category</label>
+              <select id="audit-category"><option value="">All</option><option value="agent">Agent</option><option value="enrollment">Enrollment</option><option value="job">Job</option><option value="approval">Approval</option><option value="drift">Drift</option><option value="policy">Policy</option><option value="security">Security</option></select>
+            </div>
             <button id="refresh-audit" type="button">Refresh</button>
             <button id="load-more-audit" type="button" disabled>Load more</button>
           </div>
+          <p id="audit-page-status" class="muted" role="status"></p>
           <div id="audit-list" class="list empty">No audit events loaded.</div>
         </article>
       </section>

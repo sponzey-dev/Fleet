@@ -105,6 +105,13 @@ jobs:
     with:
       mode: verify
 
+  admin-quality:
+    name: Verify Web Admin quality
+    needs: validate
+    uses: ./.github/workflows/admin-quality.yml
+    permissions:
+      contents: read
+
   build-platform:
     name: Build ${{ matrix.package }}
     needs: validate
@@ -113,7 +120,7 @@ jobs:
       matrix:
         include:
           - package: fleet-darwin-arm64
-            runner: macos-14
+            runner: macos-15
           - package: fleet-darwin-x64
             runner: macos-15-intel
           - package: fleet-linux-arm64
@@ -151,6 +158,7 @@ jobs:
     needs:
       - validate
       - catalog-performance
+      - admin-quality
       - build-platform
     runs-on: ubuntu-24.04
     permissions:

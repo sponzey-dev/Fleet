@@ -4,7 +4,7 @@ const path = require("path");
 const root = path.join(__dirname, "..", "..");
 const wrapperPackage = require("../package.json");
 const expectedLicense = "AGPL-3.0-only";
-const expectedRepository = "git+https://github.com/sponzey-lab/Fleet.git";
+const expectedRepository = "git+https://github.com/sponzey-dev/Fleet.git";
 
 const expected = [
   ["@sponzey/fleet-darwin-arm64", "darwin", "arm64"],

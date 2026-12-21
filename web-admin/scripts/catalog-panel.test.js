@@ -1,27 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as app from "../app.js";
+import { deferred, requiredValue } from "./test-support.js";
+
+/** @typedef {import('../types/catalog.js').CatalogReadApi} ReadApi */
 
 const commitA = "a".repeat(40), commitB = "b".repeat(40);
+/** @param {string} id @returns {import('../types/catalog.js').CatalogSource} */
 const source = id => ({ id, url: "https://example.com/catalog.git", reference: "main", active_commit: commitA });
+/** @param {string} commit @returns {import('../types/catalog.js').CatalogRevision} */
 const revision = commit => ({ commit, state: "ready", document_count: 1, failure: null });
+/** @param {string} path @returns {import('../types/catalog.js').CatalogDocument} */
 const doc = path => ({ path, kind: "runbook", checksum: "c".repeat(64) });
+/** @param {readonly unknown[]} items @param {string|null} [next_after] */
 const page = (items, next_after = null) => ({ items, next_after });
 const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
-
 class Element extends EventTarget {
+  /** @param {{activeElement:Element|null}} document */
   constructor(document) { super(); this.ownerDocument = document; }
   textContent = "";
   disabled = false;
-  dataset = {};
-  attributes = {};
-  rows = [];
+  /** @type {Record<string,string|undefined>} */ dataset = {};
+  /** @type {Record<string,string>} */ attributes = {};
+  /** @type {Element[]} */ rows = [];
+  /** @type {FocusOptions|undefined} */ focusOptions;
+  /** @type {(()=>Element)|undefined} */ closest;
   _html = "";
   writes = 0;
   classList = { toggle() {} };
+  /** @param {string} name @param {string} value */
   setAttribute(name, value) { this.attributes[name] = value; }
+  /** @param {string} name */
   getAttribute(name) { return this.attributes[name]; }
+  /** @param {FocusOptions} [options] */
   focus(options) { this.ownerDocument.activeElement = this; this.focusOptions = options; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
   get innerHTML() {
@@ -32,30 +43,37 @@ class Element extends EventTarget {
       return opening + Object.entries(row?.attributes || {}).map(([name, value]) => ` ${name}="${value}"`).join("") + closing;
     });
   }
+  /** @param {string} value */
   set innerHTML(value) {
-    if (this.rows.includes(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = null;
+    if (this.ownerDocument.activeElement && this.rows.includes(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = null;
     this._html = value; this.writes++;
     this.rows = [...value.matchAll(/data-catalog-(source-id|commit|path)="([^"]*)"/g)].map((match) => {
       const row = new Element(this.ownerDocument);
-      row.dataset[{ "source-id": "catalogSourceId", commit: "catalogCommit", path: "catalogPath" }[match[1]]] = match[2];
+      /** @type {Record<string,string>} */
+      const keys = { "source-id": "catalogSourceId", commit: "catalogCommit", path: "catalogPath" };
+      row.dataset[requiredValue(keys[match[1]])] = match[2];
       row.closest = () => row;
       return row;
     });
   }
   querySelectorAll() { return this.rows; }
-  contains(element) { return this === element || this.rows.includes(element); }
+  /** @param {unknown} element */
+  contains(element) { return this === element || (element instanceof Element && this.rows.includes(element)); }
   choose(index = 0) {
-    const row = this.rows[index]; row.focus({ preventScroll: true });
+    const row = requiredValue(this.rows[index]); row.focus({ preventScroll: true });
     const event = new Event("click"); Object.defineProperty(event, "target", { value: row }); this.dispatchEvent(event); return row;
   }
 }
 
+/** @param {{sources?:ReadApi['listCatalogSources'],revisions?:ReadApi['listCatalogRevisions'],documents?:ReadApi['listCatalogDocuments']}} [overrides] */
 function harness(overrides = {}) {
   assert.equal(typeof app.createCatalogPanel, "function", "app must compose the Catalog read owner into the real panel");
-  const document = { activeElement: null }, timers = new Map(); let nextTimer = 0;
-  const elements = { selection: new Element(document), ...Object.fromEntries(["sources", "revisions", "documents"].map(level => [level,
-    Object.fromEntries(["list", "status", "first", "next", "retry"].map(key => [key, new Element(document)]))])) };
-  const calls = [];
+  /** @type {{activeElement:Element|null}} */ const document = { activeElement: null };
+  /** @type {Map<import('../types/ui-clock.js').TimerHandle,()=>void>} */ const timers = new Map(); let nextTimer = 0;
+  const levelElements = () => ({list:new Element(document),status:new Element(document),first:new Element(document),next:new Element(document),retry:new Element(document)});
+  const elements = { selection: new Element(document), sources:levelElements(),revisions:levelElements(),documents:levelElements() };
+  /** @type {[level:'sources'|'revisions'|'documents',options:import('../types/catalog.js').CatalogReadOptions][]} */ const calls = [];
+  /** @type {ReadApi} */
   const apiClient = {
     listCatalogSources: options => { calls.push(["sources", options]); return (overrides.sources || (() => page([source("a")], "sources-next")))(options); },
     listCatalogRevisions: (id, options) => { calls.push(["revisions", options]); return (overrides.revisions || (() => page([revision(commitA)], "revisions-next")))(id, options); },
@@ -75,7 +93,7 @@ test("the real Catalog panel renders and navigates all three lists without fetch
   assert.match(h.elements.sources.list.innerHTML, /data-catalog-source-id="a"/);
   h.elements.sources.list.choose(); await settle(); h.elements.revisions.list.choose(); await settle();
   h.elements.documents.list.choose(); await settle();
-  assert.equal(h.panel.getSnapshot().selectedDocument.path, "a.yaml");
+  assert.equal(requiredValue(h.panel.getSnapshot().selectedDocument).path, "a.yaml");
   h.elements.documents.next.click(); await settle(); assert.match(h.elements.documents.list.innerHTML, /b.yaml/);
   h.elements.revisions.next.click(); await settle(); h.elements.sources.next.click(); await settle();
   assert.match(h.elements.sources.list.innerHTML, /data-catalog-source-id="b"/);

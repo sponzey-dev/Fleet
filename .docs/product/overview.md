@@ -23,7 +23,7 @@ Agent에서 Controller까지의 네트워크 연결은 필요하다.
 | GOAL-02 | 검토한 대상에만 승인된 작업을 전달한다 | target snapshot, 승인 전 dispatch 없음, signed envelope 검증과 audit |
 | GOAL-03 | 서버별 실행 결과와 불확실성을 구별한다 | Assignment terminal/reason, stdout/stderr, receipt와 복구 시험 |
 | GOAL-04 | 반복 작업을 Git의 특정 문서·버전으로 재현한다 | immutable catalog provenance → Job → 결과/audit |
-| GOAL-05 | drift를 승인된 수정과 새 검증으로 닫는다 | origin drift → remediation → verification Job → fresh evidence |
+| GOAL-05 | drift를 승인된 수정과 새 검증으로 닫는다 | origin drift → remediation → successful verification Job/Task → exact correlated compliant evidence |
 | GOAL-06 | 사용자·secret·자원 한계를 통제하며 운영 범위를 넓힌다 | 고유 actor/회수, provider 거절·redaction, 재현 가능한 부하 보고 |
 
 ## 대표 여정과 인수 계약
@@ -41,9 +41,10 @@ Agent에서 Controller까지의 네트워크 연결은 필요하다.
 
 ## 현재 기반과 앞으로 완성할 범위
 
-조사한 checkout은 `main`의 `6683792`/`v0.0.20` 기반이며 manifest는 `0.0.20`이다.
-보고·복구 관련 큰 uncommitted diff를 포함한다. 최신 배포 버전, npm 수록 내용 또는
-전체 미커밋 변경의 인수 완료를 뜻하지 않는다. 재개 시 commit+diff digest를 다시 고정한다.
+현재 구현 기준선은 `main`의 `d9fafd0`이며 manifest는 `0.0.20`이다.
+보고·복구·개인 계정 변경은 이 commit에 포함됐고 `v0.0.20` tag는 이전 `6683792`를 가리킨다.
+현재 checkout 설명은 최신 배포 버전, npm 수록 내용 또는 모든 보고 경로의 인수 완료를 뜻하지 않는다.
+재개 시 commit+diff digest를 다시 고정한다.
 
 현재 핵심 루프는 구현돼 있다. 단일 Controller/SQLite, Linux systemd, enrollment와 session,
 명령·Runbook·승인·취소·timeout, facts/metrics/log, policy/remediation, public Git catalog,
@@ -55,8 +56,7 @@ Agent에서 Controller까지의 네트워크 연결은 필요하다.
 [개인별 로컬 관리자 계정](../domains/identity/features/IAM-001-local-accounts.md)은
 [D-012](../decisions/decisions.md#d-012)의 범위에서 실제 HTTPS 두 사용자·Linux 작업 중 회수·복구·bounded 인증 부하를 검증했다.
 개인 계정의 상세 인수·최종 회귀는 [phase012](../../.tasks/phase012/task-list.md)에 보관했다.
-다음 기능 범위는 [OpenBao KV v2](../domains/security/features/SEC-002-openbao-kv-v2.md)의 Agent 직접 조회·AppRole 단기 인증이다.
-아직 미구현이며 이후 측정 기반 확장을 수행한다. 전체 순서는
+[OpenBao KV v2](../domains/security/features/SEC-002-openbao-kv-v2.md)의 Agent 직접 조회·AppRole 단기 인증과 제한된 실제 HTTPS/두 Linux 인수를 구현했다. 이어 단일 Linux VM/16Agent의 대표·장시간·장애와 commit I/O 개선이 D-008의 고정 기준을 통과했다([실측 결과](../../docs/load-performance.md)). 미배포 checkout 기준이며, 더 큰 운영 규모·지원 범위와 출시 인수는 P-07에서 별도 확정한다. 전체 순서는
 [D-005](../decisions/decisions.md#d-005)를 유지한다.
 각 단계는 별도로 인수하며 달력 일정·버전 번호·유료 edition 약속은 정하지 않았다.
 

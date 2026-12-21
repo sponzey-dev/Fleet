@@ -31,6 +31,36 @@ const MAX_ONE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECOVERY_BATCH: u32 = 100;
 const MAX_RECOVERY_BYTES: usize = 8 * 1024 * 1024;
 
+impl fleet_application::secret_report_policy::ControllerReportSecretPolicyQuery for SqliteStore {
+    type Error = StoreError;
+    fn stored_report_task(
+        &self,
+        key: &ReportKey,
+    ) -> Result<Option<fleet_application::secret_report_policy::StoredReportTask>, Self::Error>
+    {
+        use fleet_application::secret_report_policy::StoredReportTask;
+        let [controller, agent, job, task, _] = key.parts();
+        let definition: Option<(bool, bool, Option<String>)> = self.connection.query_row(
+            "SELECT j.command_program IS NOT NULL, j.drift_policy_document IS NOT NULL, j.runbook_document
+             FROM task_assignments ta JOIN jobs j ON j.id=ta.job_id
+             WHERE j.id=?1 AND ta.id=?2 AND ta.agent_id=?3
+               AND ?4=(SELECT namespace FROM controller_delivery_identity WHERE id=1)",
+            params![job, task, agent, controller], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        match definition {
+            None => Ok(None),
+            Some((true, false, None)) => Ok(Some(StoredReportTask::Command)),
+            Some((false, true, None)) => Ok(Some(StoredReportTask::DriftCheck)),
+            Some((false, false, Some(document))) => {
+                Ok(Some(StoredReportTask::RunbookDocument(document)))
+            }
+            _ => Err(StoreError::Domain(
+                "report task definition is ambiguous".into(),
+            )),
+        }
+    }
+}
+
 struct StoredVerificationProvenance {
     has_drift_document: bool,
     policy_id: Option<String>,
@@ -594,12 +624,33 @@ fn commit_task_lifecycle_effect(
     if stored_job != job || stored_agent != agent {
         return Err(StoreError::AssignmentOwnershipMismatch);
     }
+    // Ephemeral artifact finals can overtake the journal's lifecycle delivery.
+    // Only an already committed, exact-owner final can justify a late observation;
+    // a terminal Assignment alone is never proof of stored report effects.
+    let committed_final = was_dispatched
+        && matches!(
+            assignment_status.as_str(),
+            "succeeded" | "failed" | "expired"
+        )
+        && matches!(
+            transition,
+            TaskLifecycleTransition::Accepted | TaskLifecycleTransition::Started
+        )
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM controller_report_inbox
+             WHERE controller_namespace=?1 AND agent_id=?2 AND job_id=?3 AND task_id=?4
+               AND report_id='final-result' AND class='final_result' AND status='committed')",
+            params![controller, agent, job, task],
+            |row| row.get::<_, bool>(0),
+        )?;
     let late_reason = if assignment_status == "failed"
         && last_error.as_deref() == Some("execution_outcome_unknown")
     {
         Some("execution_outcome_unknown")
     } else if assignment_status == "canceled" && was_dispatched {
         Some("controller_canceled")
+    } else if committed_final {
+        Some("final_result_already_committed")
     } else {
         None
     };
@@ -851,8 +902,8 @@ impl ControllerInboxTaskRejectedRepository for SqliteStore {
             TaskLifecycleCommit {
                 occurred_at: effect.occurred_at,
                 transition: TaskLifecycleTransition::Rejected,
-                remediation: None,
-                remediation_audit: None,
+                remediation: effect.remediation.as_ref(),
+                remediation_audit: effect.remediation_audit.as_ref(),
                 rejection: Some((effect.reason_code.as_str(), effect.reason.as_str())),
             },
         )
@@ -868,11 +919,17 @@ impl ControllerInboxEvidenceRepository for SqliteStore {
     ) -> Result<InboxEffectOutcome, Self::Error> {
         let [controller, agent, job, task, report_id] = effect.key.parts();
         let provenance = &effect.provenance;
-        if provenance.job_id.as_ref().map(|id| id.as_str()) != Some(job)
-            || provenance.task_id.as_ref().map(|id| id.as_str()) != Some(task)
-            || provenance.purpose.is_none()
-            || provenance.policy_id.as_deref() != Some(effect.report.policy_name.as_str())
-            || provenance.policy_version.is_none()
+        let uncorrelated = *provenance == fleet_domain::DriftReportProvenance::uncorrelated();
+        let valid_provenance = if uncorrelated {
+            effect.remediation_proposal.is_none()
+        } else {
+            provenance.job_id.as_ref().map(|id| id.as_str()) == Some(job)
+                && provenance.task_id.as_ref().map(|id| id.as_str()) == Some(task)
+                && provenance.purpose.is_some()
+                && provenance.policy_id.as_deref() == Some(effect.report.policy_name.as_str())
+                && provenance.policy_version.is_some()
+        };
+        if !valid_provenance
             || effect.report.acknowledgement != DriftAcknowledgement::Open
             || effect.report.severity != DriftSeverity::for_status(effect.report.status.clone())
         {
@@ -920,7 +977,8 @@ impl ControllerInboxEvidenceRepository for SqliteStore {
                 return Err(StoreError::AssignmentOwnershipMismatch);
             }
             let job_provenance: Option<StoredVerificationProvenance> = self.connection.query_row(
-                "SELECT drift_policy_document IS NOT NULL, drift_policy_id, drift_policy_version, drift_purpose
+                "SELECT drift_policy_document IS NOT NULL AND command_program IS NULL AND runbook_document IS NULL,
+                        drift_policy_id, drift_policy_version, drift_purpose
                  FROM jobs WHERE id = ?1", params![job],
                 |row| Ok(StoredVerificationProvenance {
                     has_drift_document: row.get(0)?,
@@ -936,7 +994,7 @@ impl ControllerInboxEvidenceRepository for SqliteStore {
                     && stored.policy_version == expected_version
                     && stored.purpose.as_deref() == provenance.purpose.map(DriftCheckPurpose::as_str))
             {
-                return Err(StoreError::Domain("inbox drift provenance mismatch".into()));
+                return Err(StoreError::DriftEvidenceProvenanceMismatch);
             }
             if let Some(proposal) = &effect.remediation_proposal {
                 self.save_verified_drift_proposal_in_transaction(proposal)?;
@@ -970,13 +1028,47 @@ impl ControllerInboxEvidenceRepository for SqliteStore {
     }
 }
 
+struct DeferredArtifactPreparation<'a> {
+    metadata: &'a [fleet_domain::RenderedArtifactMetadata],
+    prepare: &'a mut dyn FnMut() -> Result<
+        Vec<fleet_application::delivery::ControllerPreparedArtifact>,
+        StoreError,
+    >,
+}
+
 impl ControllerInboxFinalRepository for SqliteStore {
     type Error = StoreError;
-
     fn commit_final_effect(
         &mut self,
         effect: &ControllerInboxFinalEffect,
-    ) -> Result<InboxEffectOutcome, Self::Error> {
+    ) -> Result<InboxEffectOutcome, StoreError> {
+        self.commit_final_effect_inner(effect, None)
+    }
+}
+
+impl fleet_application::delivery::ControllerInboxArtifactFinalRepository for SqliteStore {
+    fn commit_final_effect_with_artifact_preparation(
+        &mut self,
+        effect: &ControllerInboxFinalEffect,
+        metadata: &[fleet_domain::RenderedArtifactMetadata],
+        prepare: &mut dyn FnMut() -> Result<
+            Vec<fleet_application::delivery::ControllerPreparedArtifact>,
+            StoreError,
+        >,
+    ) -> Result<InboxEffectOutcome, StoreError> {
+        self.commit_final_effect_inner(
+            effect,
+            Some(DeferredArtifactPreparation { metadata, prepare }),
+        )
+    }
+}
+
+impl SqliteStore {
+    fn commit_final_effect_inner(
+        &mut self,
+        effect: &ControllerInboxFinalEffect,
+        mut preparation: Option<DeferredArtifactPreparation<'_>>,
+    ) -> Result<InboxEffectOutcome, StoreError> {
         let audit_action = match effect.status {
             AssignmentStatus::Succeeded => "job_completed",
             AssignmentStatus::Failed => "job_failed",
@@ -984,12 +1076,30 @@ impl ControllerInboxFinalRepository for SqliteStore {
             AssignmentStatus::Expired => "job_timed_out",
             _ => return Err(StoreError::Domain("inbox final status is invalid".into())),
         };
-        if effect.artifact_count != effect.prepared_artifacts().len() {
+        let expected_metadata: Vec<_> = match &preparation {
+            Some(preparation) => preparation.metadata.to_vec(),
+            None => effect
+                .prepared_artifacts()
+                .iter()
+                .map(|p| p.metadata.clone())
+                .collect(),
+        };
+        if effect.artifact_count != expected_metadata.len()
+            || (preparation.is_some() && !effect.prepared_artifacts().is_empty())
+        {
             return Err(StoreError::Domain(
                 "inbox final artifacts are not fully prepared".into(),
             ));
         }
         let [controller, agent, job, task, report] = effect.key.parts();
+        for metadata in &expected_metadata {
+            if metadata.job_id.as_str() != job
+                || metadata.agent_id.as_str() != agent
+                || metadata.task_id.as_str() != task
+            {
+                return Err(StoreError::AssignmentOwnershipMismatch);
+            }
+        }
         for prepared in effect.prepared_artifacts() {
             let metadata = &prepared.metadata;
             if metadata.job_id.as_str() != job
@@ -1111,7 +1221,7 @@ impl ControllerInboxFinalRepository for SqliteStore {
                 ));
             }
             if crate::assignment_status_value_is_terminal(&assignment_status) {
-                let non_artifact_job_without_remediation: bool = self.connection.query_row(
+                let single_task_job_without_remediation: bool = self.connection.query_row(
                     "SELECT (
                                 (command_program IS NOT NULL AND runbook_document IS NULL
                                     AND drift_policy_document IS NULL)
@@ -1131,10 +1241,86 @@ impl ControllerInboxFinalRepository for SqliteStore {
                     && last_error.as_deref() == Some("execution_outcome_unknown");
                 let canceled_assignment =
                     assignment_status == "canceled" && was_dispatched && output_tracked_job;
+                let no_artifacts =
+                    effect.artifact_count == 0 && effect.prepared_artifacts().is_empty();
+                let secret_metadata_only = if effect.artifact_count > 0
+                    && job_shape == Some((false, true, false))
+                    && effect
+                        .prepared_artifacts()
+                        .iter()
+                        .all(|artifact| artifact.stored_body.is_none())
+                {
+                    let document: String = self.connection.query_row(
+                        "SELECT runbook_document FROM jobs WHERE id=?1",
+                        params![job],
+                        |row| row.get(0),
+                    )?;
+                    fleet_domain::parse_runbook_document(&document)
+                        .map_err(|_| {
+                            StoreError::Domain("late report stored Runbook invalid".into())
+                        })?
+                        .has_secret_references()
+                } else {
+                    false
+                };
+                let ordinary_artifact_disposition = if preparation.is_some()
+                    && effect.artifact_count > 0
+                    && job_shape == Some((false, true, false))
+                {
+                    let document: String = self.connection.query_row(
+                        "SELECT runbook_document FROM jobs WHERE id=?1",
+                        params![job],
+                        |row| row.get(0),
+                    )?;
+                    let runbook =
+                        fleet_domain::parse_runbook_document(&document).map_err(|_| {
+                            StoreError::Domain("late report stored Runbook invalid".into())
+                        })?;
+                    let terminal_status = match assignment_status.as_str() {
+                        "failed" => Some(AssignmentStatus::Failed),
+                        "canceled" => Some(AssignmentStatus::Canceled),
+                        _ => None,
+                    };
+                    terminal_status.is_some_and(|status| {
+                        fleet_domain::ordinary_runbook_late_artifact_disposition_allowed(
+                            &runbook,
+                            status,
+                            last_error.as_deref(),
+                            was_dispatched,
+                            !single_task_job_without_remediation,
+                        )
+                    })
+                } else {
+                    false
+                };
+                let remediation_owner: bool = self.connection.query_row(
+                    "SELECT COUNT(*) = 1 AND MIN(agent_id) = ?2 FROM remediation_requests WHERE job_id = ?1",
+                    params![job, agent], |row| row.get(0),
+                )?;
+                let terminal_status = AssignmentStatus::parse(&assignment_status);
+                let remediation_terminal = remediation_owner
+                    && job_shape == Some((false, true, false))
+                    && terminal_status.is_some_and(|status| fleet_domain::remediation_late_final_disposition_allowed(status, last_error.as_deref(), was_dispatched));
+                let remediation_public_artifact = if remediation_terminal && effect.artifact_count > 0 && preparation.is_some() {
+                    let document: String = self.connection.query_row("SELECT runbook_document FROM jobs WHERE id=?1", params![job], |row| row.get(0))?;
+                    !fleet_domain::parse_runbook_document(&document).map_err(|_| StoreError::Domain("late report stored Runbook invalid".into()))?.has_secret_references()
+                } else { false };
+                if remediation_terminal && (no_artifacts || secret_metadata_only || remediation_public_artifact) {
+                    self.insert_audit(&AuditEvent {
+                        category: AuditCategory::Job,
+                        action: if assignment_status == "canceled" { "assignment_canceled_final_result_received" } else { "assignment_late_final_result_received" }.into(),
+                        actor: AuditActor::new("controller"),
+                        target: AuditTarget::new(task),
+                        value: AuditValue::Redacted,
+                        occurred_at: effect.occurred_at,
+                    })?;
+                    let changed = self.connection.execute("UPDATE controller_report_inbox SET status='committed',body=NULL WHERE controller_namespace=?1 AND agent_id=?2 AND job_id=?3 AND task_id=?4 AND report_id=?5 AND digest_hex=?6 AND status='pending_effects'", params![controller, agent, job, task, report, digest])?;
+                    if changed != 1 { return Err(StoreError::Domain("late remediation inbox disposition failed".into())); }
+                    return Ok(InboxEffectOutcome::LateDispositionCommitted(ReportDigest(digest_bytes)));
+                }
                 if (late_g2 || canceled_assignment)
-                    && non_artifact_job_without_remediation
-                    && effect.artifact_count == 0
-                    && effect.prepared_artifacts().is_empty()
+                    && single_task_job_without_remediation
+                    && (no_artifacts || secret_metadata_only || ordinary_artifact_disposition)
                     && effect.prepared_remediation().is_none()
                 {
                     if output_tracked_job && let Some(summary) = output_summary {
@@ -1150,7 +1336,11 @@ impl ControllerInboxFinalRepository for SqliteStore {
                         .into(),
                         actor: AuditActor::new("controller"),
                         target: AuditTarget::new(task),
-                        value: AuditValue::Plain(effect.status.as_str().to_owned()),
+                        value: if ordinary_artifact_disposition {
+                            AuditValue::Redacted
+                        } else {
+                            AuditValue::Plain(effect.status.as_str().to_owned())
+                        },
                         occurred_at: effect.occurred_at,
                     })?;
                     let changed = self.connection.execute(
@@ -1200,6 +1390,34 @@ impl ControllerInboxFinalRepository for SqliteStore {
                     "inbox final follow-up effects unsupported".into(),
                 ));
             }
+            // BEGIN IMMEDIATE already owns the writer. Cancellation/G2 cannot
+            // overtake the guard while bounded local body preparation runs.
+            let prepared_artifacts = match preparation.as_mut() {
+                Some(preparation) => (preparation.prepare)()?,
+                None => effect.prepared_artifacts().to_vec(),
+            };
+            if prepared_artifacts.len() != expected_metadata.len() {
+                return Err(StoreError::Domain(
+                    "artifact preparation count mismatch".into(),
+                ));
+            }
+            for (prepared, expected) in prepared_artifacts.iter().zip(&expected_metadata) {
+                if &prepared.metadata != expected {
+                    return Err(StoreError::Domain(
+                        "artifact preparation metadata mismatch".into(),
+                    ));
+                }
+                if let Some(body) = &prepared.stored_body
+                    && (body.id != expected.id
+                        || body.retention_class != expected.retention_class
+                        || body.checksum != expected.checksum
+                        || body.size_bytes != expected.size_bytes)
+                {
+                    return Err(StoreError::Domain(
+                        "artifact preparation body mismatch".into(),
+                    ));
+                }
+            }
             let changed = self.connection.execute(
                 "UPDATE task_assignments SET status = ?4, completed_at = ?5,
                         last_error = COALESCE(?6, last_error)
@@ -1218,7 +1436,7 @@ impl ControllerInboxFinalRepository for SqliteStore {
                     "inbox final assignment update failed".into(),
                 ));
             }
-            for prepared in effect.prepared_artifacts() {
+            for prepared in &prepared_artifacts {
                 self.save_rendered_artifact_metadata_record(&prepared.metadata)?;
             }
             if let Some(prepared) = effect.prepared_remediation() {

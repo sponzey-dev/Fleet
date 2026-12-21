@@ -3,6 +3,11 @@
 //! A recovery commit changes an existing assignment to failed with a typed
 //! unknown-outcome reason; it never authorizes task replay or reruns host effects.
 
+use crate::delivery::ControllerPreparedRemediation;
+use crate::{
+    PrepareRemediationExecutionTransition, RemediationExecutionTransition,
+    RemediationJobResultStatus, RemediationRequestRecord,
+};
 use fleet_domain::assignment_recovery::{AssignmentRecoveryAssessment, assess_assignment_recovery};
 use fleet_domain::delivery::InterruptedExecution;
 use fleet_domain::{AssignmentStatus, JobId, TaskId};
@@ -28,6 +33,8 @@ pub struct AssignmentRecoveryCandidate {
     pub dispatched_at: Option<SystemTime>,
     /// Maximum execution duration assigned to this task.
     pub execution_timeout: Duration,
+    /// Canonical remediation snapshot, when this assignment belongs to a remediation job.
+    pub remediation: Option<RemediationRequestRecord>,
 }
 
 /// Outcome of committing a conditional unknown-execution transition.
@@ -66,6 +73,7 @@ pub trait AssignmentRecoveryRepository {
         candidate: &AssignmentRecoveryCandidate,
         reason: InterruptedExecution,
         now: SystemTime,
+        remediation: Option<&ControllerPreparedRemediation>,
     ) -> Result<AssignmentRecoveryCommitOutcome, Self::Error>;
 }
 
@@ -98,6 +106,8 @@ pub enum RecoverUncertainAssignmentsError<RepositoryError> {
     InvalidBatchLimit,
     /// The repository violated its bounded result contract.
     RepositoryExceededBatchLimit,
+    /// The observed remediation cannot safely transition with this assignment.
+    InvalidRemediationTransition,
     /// A repository read or conditional commit failed.
     Repository(RepositoryError),
 }
@@ -111,6 +121,9 @@ impl<RepositoryError: Display> Display for RecoverUncertainAssignmentsError<Repo
                     formatter,
                     "assignment recovery repository exceeded its batch limit"
                 )
+            }
+            Self::InvalidRemediationTransition => {
+                write!(formatter, "invalid remediation recovery transition")
             }
             Self::Repository(error) => write!(formatter, "repository error: {error}"),
         }
@@ -153,11 +166,34 @@ impl RecoverUncertainAssignments {
                 input.now,
             ) {
                 AssignmentRecoveryAssessment::ExecutionOutcomeUnknown => {
+                    let remediation = match candidate.remediation.clone() {
+                        Some(record) => {
+                            let expected = record.status.clone();
+                            let (updated, audit) = PrepareRemediationExecutionTransition::execute(
+                                record,
+                                candidate.job_id.as_str(),
+                                RemediationExecutionTransition::Result(
+                                    RemediationJobResultStatus::Failed,
+                                ),
+                                "controller-recovery",
+                                input.now,
+                            )
+                            .map_err(|_| {
+                                RecoverUncertainAssignmentsError::InvalidRemediationTransition
+                            })?
+                            .ok_or(
+                                RecoverUncertainAssignmentsError::InvalidRemediationTransition,
+                            )?;
+                            Some(ControllerPreparedRemediation::new(expected, updated, audit))
+                        }
+                        None => None,
+                    };
                     match repository
                         .commit_unknown_execution_outcome(
                             &candidate,
                             InterruptedExecution::OutcomeUnknown,
                             input.now,
+                            remediation.as_ref(),
                         )
                         .map_err(RecoverUncertainAssignmentsError::Repository)?
                     {
@@ -219,6 +255,7 @@ mod tests {
             candidate: &AssignmentRecoveryCandidate,
             reason: InterruptedExecution,
             now: SystemTime,
+            _remediation: Option<&ControllerPreparedRemediation>,
         ) -> Result<AssignmentRecoveryCommitOutcome, Self::Error> {
             self.committed
                 .push((candidate.task_id.clone(), reason, now));
@@ -240,6 +277,7 @@ mod tests {
             status,
             dispatched_at,
             execution_timeout: Duration::from_secs(10),
+            remediation: None,
         }
     }
 

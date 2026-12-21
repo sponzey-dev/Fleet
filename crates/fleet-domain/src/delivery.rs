@@ -130,6 +130,34 @@ impl JournalCapacity {
         Ok(())
     }
 
+    /// Rejects an execution whose known non-final reports cannot fit the current
+    /// quota. This admission floor is not a reservation against later concurrent
+    /// reports or a promise to capture every runtime output byte.
+    pub fn reserve_execution_with_report_floor(
+        self,
+        usage: JournalUsage,
+        metadata_bytes: u64,
+        final_bytes: u64,
+        known_non_final: JournalUsage,
+    ) -> Result<(), DeliveryError> {
+        self.reserve_execution(usage, metadata_bytes, final_bytes)?;
+        let reports = usage
+            .reports
+            .checked_add(known_non_final.reports)
+            .ok_or(DeliveryError::CapacityExceeded)?;
+        let bytes = usage
+            .bytes
+            .checked_add(metadata_bytes)
+            .and_then(|n| n.checked_add(known_non_final.bytes))
+            .ok_or(DeliveryError::CapacityExceeded)?;
+        if reports > self.maximum.reports - self.final_reserve.reports
+            || bytes > self.maximum.bytes - self.final_reserve.bytes
+        {
+            return Err(DeliveryError::CapacityExceeded);
+        }
+        Ok(())
+    }
+
     /// Returns the prospective usage without mutating state. A repository must
     /// check and append in the same transaction; this is not a concurrency lock.
     pub fn after_append(
@@ -338,6 +366,70 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn known_report_floor_checks_count_and_accounted_bytes_at_current_non_final_boundary() {
+        let capacity = JournalCapacity::new(
+            JournalUsage {
+                reports: 10,
+                bytes: 10_000,
+            },
+            JournalUsage {
+                reports: 4,
+                bytes: 4_000,
+            },
+        )
+        .unwrap();
+        let usage = JournalUsage {
+            reports: 1,
+            bytes: 1_000,
+        };
+        assert!(
+            capacity
+                .reserve_execution_with_report_floor(
+                    usage,
+                    100,
+                    4_000,
+                    JournalUsage {
+                        reports: 5,
+                        bytes: 4_900
+                    }
+                )
+                .is_ok()
+        );
+        for floor in [
+            JournalUsage {
+                reports: 6,
+                bytes: 4_900,
+            },
+            JournalUsage {
+                reports: 5,
+                bytes: 4_901,
+            },
+            JournalUsage {
+                reports: u64::MAX,
+                bytes: 0,
+            },
+            JournalUsage {
+                reports: 0,
+                bytes: u64::MAX,
+            },
+        ] {
+            assert_eq!(
+                capacity.reserve_execution_with_report_floor(usage, 100, 4_000, floor),
+                Err(DeliveryError::CapacityExceeded)
+            );
+        }
+        assert_eq!(
+            capacity.reserve_execution_with_report_floor(
+                usage,
+                100,
+                4_000,
+                JournalUsage::default()
+            ),
+            capacity.reserve_execution(usage, 100, 4_000)
+        );
     }
 
     #[test]

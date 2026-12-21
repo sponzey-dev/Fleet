@@ -16,6 +16,34 @@ pub struct Runbook {
     pub tasks: Vec<RunbookTask>,
 }
 
+impl Runbook {
+    /// Classifies the immutable document, including declared but unused secret bindings.
+    /// Agent-supplied artifact flags or result metadata cannot weaken this classification.
+    pub fn has_secret_references(&self) -> bool {
+        self.tasks.iter().any(|task| {
+            matches!(task,
+            RunbookTask::FileTemplate(template) if template.variables.values().any(|value|
+                matches!(value, TemplateVariableValue::SecretRef(_))))
+        })
+    }
+}
+
+#[cfg(test)]
+mod secret_usage_tests {
+    use super::*;
+    #[test]
+    fn runbook_secret_classification_includes_unused_binding_and_preview() {
+        let mut runbook = parse_runbook_document("apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: classification\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /private-test-only/value\n      content: public-text\n      secretRefs: unused=secret://fixture/value\n").unwrap();
+        assert!(runbook.has_secret_references());
+        runbook.check_mode = true;
+        assert!(runbook.has_secret_references());
+        if let RunbookTask::FileTemplate(template) = &mut runbook.tasks[0] {
+            template.variables.clear();
+        }
+        assert!(!runbook.has_secret_references());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunbookStrategy {
     pub concurrency: u32,
@@ -121,6 +149,7 @@ pub enum TemplateRenderError {
     },
     UnsupportedExpression(String),
     UnclosedExpression,
+    OutputLimitExceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +178,7 @@ impl Display for TemplateRenderError {
                 write!(formatter, "unsupported template expression: {expression}")
             }
             Self::UnclosedExpression => write!(formatter, "unclosed template expression"),
+            Self::OutputLimitExceeded => write!(formatter, "template output limit exceeded"),
         }
     }
 }
@@ -1055,6 +1085,35 @@ pub fn render_template_content(
     )
 }
 
+/// Renders only plain bindings, checking the caller's byte budget before each append.
+/// No output is returned after a size/format failure; secret references require their
+/// separate provider preparation path. This limit is independent of secret-file policy.
+pub fn render_plain_template_content_bounded(
+    template: &str,
+    variables: &BTreeMap<String, TemplateVariableValue>,
+    max_bytes: usize,
+) -> Result<String, TemplateRenderError> {
+    let mut rendered = String::new();
+    visit_template_parts(template, variables, |part| {
+        let value = match part {
+            TemplatePart::Text(value) => value,
+            TemplatePart::Secret { key, .. } => {
+                return Err(TemplateRenderError::SecretRefRequiresProvider {
+                    key: key.to_owned(),
+                });
+            }
+        };
+        rendered
+            .len()
+            .checked_add(value.len())
+            .filter(|length| *length <= max_bytes)
+            .ok_or(TemplateRenderError::OutputLimitExceeded)?;
+        rendered.push_str(value);
+        Ok(())
+    })?;
+    Ok(rendered)
+}
+
 pub fn render_template_content_with_secret_resolver(
     template: &str,
     variables: &BTreeMap<String, TemplateVariableValue>,
@@ -1071,9 +1130,92 @@ fn render_template_content_internal(
     >,
 ) -> Result<String, TemplateRenderError> {
     let mut rendered = String::with_capacity(template.len());
+    visit_template_parts(template, variables, |part| {
+        match part {
+            TemplatePart::Text(value) => rendered.push_str(value),
+            TemplatePart::Secret { key, reference } => {
+                let Some(resolve_secret) = resolve_secret.as_mut() else {
+                    return Err(TemplateRenderError::SecretRefRequiresProvider {
+                        key: key.to_owned(),
+                    });
+                };
+                let secret = resolve_secret(reference).map_err(|reason| {
+                    TemplateRenderError::SecretRefResolutionFailed {
+                        key: key.to_owned(),
+                        reason,
+                    }
+                })?;
+                rendered.push_str(&secret);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(rendered)
+}
+
+/// Emits into caller-owned, uncommitted material without copying resolved secrets here.
+/// The caller owns/wipes partial output on failure and must not publish host effects in emit.
+pub fn write_bounded_template_content<'value>(
+    template: &str,
+    variables: &BTreeMap<String, TemplateVariableValue>,
+    max_bytes: usize,
+    mut resolve: impl FnMut(&SecretRef) -> Result<&'value str, TemplateSecretResolutionFailure>,
+    mut emit: impl FnMut(&str) -> Result<(), TemplateRenderError>,
+) -> Result<usize, TemplateRenderError> {
+    let mut written = 0;
+    visit_template_parts(template, variables, |part| {
+        let value = match part {
+            TemplatePart::Text(value) => value,
+            TemplatePart::Secret { key, reference } => resolve(reference).map_err(|reason| {
+                TemplateRenderError::SecretRefResolutionFailed {
+                    key: key.to_owned(),
+                    reason,
+                }
+            })?,
+        };
+        written = checked_template_output_length(written, value.len(), max_bytes)?;
+        emit(value)
+    })?;
+    Ok(written)
+}
+
+fn checked_template_output_length(
+    current: usize,
+    additional: usize,
+    maximum: usize,
+) -> Result<usize, TemplateRenderError> {
+    current
+        .checked_add(additional)
+        .filter(|length| {
+            *length <= maximum.min(crate::secret_preparation::SECRET_MAX_RENDERED_FILE_BYTES)
+        })
+        .ok_or(TemplateRenderError::OutputLimitExceeded)
+}
+
+enum TemplatePart<'a> {
+    Text(&'a str),
+    Secret {
+        key: &'a str,
+        reference: &'a SecretRef,
+    },
+}
+
+/// Validates expressions and variable bindings without resolving secret references.
+pub fn validate_template_content(
+    template: &str,
+    variables: &BTreeMap<String, TemplateVariableValue>,
+) -> Result<(), TemplateRenderError> {
+    visit_template_parts(template, variables, |_| Ok(()))
+}
+
+fn visit_template_parts<'a>(
+    template: &'a str,
+    variables: &'a BTreeMap<String, TemplateVariableValue>,
+    mut visit: impl FnMut(TemplatePart<'a>) -> Result<(), TemplateRenderError>,
+) -> Result<(), TemplateRenderError> {
     let mut remainder = template;
     while let Some(start) = remainder.find("{{") {
-        rendered.push_str(&remainder[..start]);
+        visit(TemplatePart::Text(&remainder[..start]))?;
         let expression_start = start + 2;
         let Some(end) = remainder[expression_start..].find("}}") else {
             return Err(TemplateRenderError::UnclosedExpression);
@@ -1082,20 +1224,12 @@ fn render_template_content_internal(
         let expression = remainder[expression_start..expression_end].trim();
         validate_template_expression(expression)?;
         match variables.get(expression) {
-            Some(TemplateVariableValue::Plain(value)) => rendered.push_str(value),
+            Some(TemplateVariableValue::Plain(value)) => visit(TemplatePart::Text(value))?,
             Some(TemplateVariableValue::SecretRef(reference)) => {
-                let Some(resolve_secret) = resolve_secret.as_mut() else {
-                    return Err(TemplateRenderError::SecretRefRequiresProvider {
-                        key: expression.to_owned(),
-                    });
-                };
-                let secret = resolve_secret(reference).map_err(|reason| {
-                    TemplateRenderError::SecretRefResolutionFailed {
-                        key: expression.to_owned(),
-                        reason,
-                    }
+                visit(TemplatePart::Secret {
+                    key: expression,
+                    reference,
                 })?;
-                rendered.push_str(&secret);
             }
             None => {
                 return Err(TemplateRenderError::MissingVariable {
@@ -1105,8 +1239,7 @@ fn render_template_content_internal(
         }
         remainder = &remainder[expression_end + 2..];
     }
-    rendered.push_str(remainder);
-    Ok(rendered)
+    visit(TemplatePart::Text(remainder))
 }
 
 fn validate_template_expression(expression: &str) -> Result<(), TemplateRenderError> {
@@ -1130,6 +1263,102 @@ fn validate_template_expression(expression: &str) -> Result<(), TemplateRenderEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_plain_renderer_checks_utf8_expansion_without_secret_file_cap() {
+        let variables = BTreeMap::from([(
+            "value".to_owned(),
+            TemplateVariableValue::Plain("é中".to_owned()),
+        )]);
+        let expected = "é中é中";
+        assert!(
+            render_plain_template_content_bounded(
+                "{{value}}{{value}}",
+                &variables,
+                expected.len() - 1
+            )
+            .is_err()
+        );
+        for budget in [expected.len(), expected.len() + 1] {
+            assert_eq!(
+                render_plain_template_content_bounded("{{value}}{{value}}", &variables, budget)
+                    .unwrap(),
+                expected
+            );
+        }
+        let value = "a".repeat(crate::secret_preparation::SECRET_MAX_RENDERED_FILE_BYTES + 1);
+        assert_eq!(
+            render_plain_template_content_bounded(&value, &BTreeMap::new(), value.len())
+                .unwrap()
+                .len(),
+            value.len()
+        );
+        let secret = BTreeMap::from([(
+            "value".to_owned(),
+            TemplateVariableValue::SecretRef(SecretRef::parse("secret://fixture/value").unwrap()),
+        )]);
+        assert!(matches!(
+            render_plain_template_content_bounded("{{value}}", &secret, 100),
+            Err(TemplateRenderError::SecretRefRequiresProvider { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_template_writer_accepts_exact_bytes_but_rejects_expansion_before_emit() {
+        let reference = SecretRef::parse("secret://app/key").unwrap();
+        let variables = BTreeMap::from([(
+            "token".to_owned(),
+            TemplateVariableValue::SecretRef(reference),
+        )]);
+        let value = "private-value";
+        let mut output = String::new();
+        let written = write_bounded_template_content(
+            "{{ token }}",
+            &variables,
+            value.len(),
+            |_| Ok(value),
+            |part| {
+                output.push_str(part);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, value.len());
+        assert_eq!(output, value);
+        output.clear();
+        let error = write_bounded_template_content(
+            "{{token}}{{token}}{{token}}",
+            &variables,
+            value.len() * 2,
+            |_| Ok(value),
+            |part| {
+                output.push_str(part);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, TemplateRenderError::OutputLimitExceeded);
+        assert_eq!(output.len(), value.len() * 2);
+        assert!(!error.to_string().contains(value));
+    }
+
+    #[test]
+    fn bounded_template_writer_uses_utf8_bytes_and_checked_length_arithmetic() {
+        let variables = BTreeMap::from([("x".into(), TemplateVariableValue::Plain("é".into()))]);
+        let error = write_bounded_template_content(
+            "{{x}}{{x}}",
+            &variables,
+            3,
+            |_| Err(TemplateSecretResolutionFailure::Denied),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error, TemplateRenderError::OutputLimitExceeded);
+        assert_eq!(
+            checked_template_output_length(usize::MAX, 1, usize::MAX),
+            Err(TemplateRenderError::OutputLimitExceeded)
+        );
+    }
 
     const NGINX_RUNBOOK: &str = r#"
 apiVersion: fleet.sponzey.dev/v1alpha1

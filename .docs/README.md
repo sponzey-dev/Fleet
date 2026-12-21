@@ -1,6 +1,6 @@
 # Fleet 문서 지도
 
-기준일: 2026-10-27. 이 지도는 재정립한 제품 정의를 전체 계획·기능·계약에 연결한다.
+기준일: 2026-11-04. 이 지도는 재정립한 제품 정의를 전체 계획·기능·계약에 연결한다.
 문서 작성은 기능 구현이나 검증 통과를 뜻하지 않는다.
 
 ## 처음 읽을 때
@@ -25,8 +25,9 @@
 | HTTP API 변경 | [docs/api.md](../docs/api.md), [OpenAPI](../docs/openapi.json) | [Admin schema](../web-admin/api.schema.json), client coverage |
 | wire·receipt·실행 복구 변경 | [docs/protocol.md](../docs/protocol.md) | `fleet-protocol`, Agent/Controller/Store contract tests |
 | 전체 순서·착수·완료 기준 | [plans/plan.md](plans/plan.md) | 기능·사례 ID와 결정 기록 |
-| 현재 실행 계획 | [.tasks/plan.md](../.tasks/plan.md), [SEC-002](domains/security/features/SEC-002-openbao-kv-v2.md) | OpenBao KV v2 한 개·Agent 직접 조회·AppRole/준비별 단기 인증. 계획 확정·실제 provider 미구현/인수 미실행. 구현 요청 시 새 task 목록을 생성 |
-| 완료 task·실제 시험 결과 | [phase011](../.tasks/phase011/task-list.md), [phase012](../.tasks/phase012/task-list.md) | P-01–03/legacy task056 및 P-04 개인 계정 인수/정리 보관. .tasks는 Git ignored 로컬 기록이며 배포 checkout에 없을 수 있음 |
+| 개발 계획과 다음 우선순위 | [.tasks/plan.md](../.tasks/plan.md), [P-07](plans/plan.md#p-07) | Linux 인수와 Controller HTTPS 서비스 설치·재시작 검증 완료 |
+| 최근 완료 기록 | [phase017](../.tasks/phase017/task-list.md), [RES-004](domains/execution/features/RES-004-storage-pressure.md) | 저장소 관찰·새 실행 보호 B-1의36파일/17task·진행33개. 기존 phase002–phase016 보존; 새 phase017은 내부 이동 |
+| 완료 task·실제 시험 결과 | [phase011](../.tasks/phase011/task-list.md), [phase012](../.tasks/phase012/task-list.md), [phase013](../.tasks/phase013/task-list.md), [phase014](../.tasks/phase014/task-list.md), [phase015](../.tasks/phase015/task-list.md), [phase016](../.tasks/phase016/task-list.md) | P-01–03·개인 계정·OpenBao·P-06 제한된 부하/개선·UI-002 및 일반 Runbook 보고 복구 인수와 정리 기록. phase016은21파일/18task·ART-AC-00–09. .tasks는 Git ignored 로컬 기록이며 배포 checkout에 없을 수 있음 |
 | 서비스·장애·release 작업 | [service install](../docs/service-install.md), [release gate](../docs/release-gate.md) | 기존 scripts, 정확한 환경·소스 기준·시험 증거 |
 
 API/schema와 실행 기록은 도구가 사용하는 기존 경로를 유지한다. `.docs/plans/plan.md`는
@@ -65,8 +66,20 @@ AGPL-3.0-only, v2 paired cutover다. 사용자 확정 순서는 [D-005](decision
 [catalog 실행 연결](domains/catalog/features/CAT-002-catalog-execution.md)은 완료 증거를 phase011에 보관했다.
 [개인별 로컬 관리자 계정](domains/identity/features/IAM-001-local-accounts.md)은 D-012/013 기준의
 제한된 실제 HTTPS/Linux 인수·최종 정리를 완료했고 phase012에41개 파일을 이동 보관했다.
-현재 다음 범위는 [SEC-002 OpenBao KV v2](domains/security/features/SEC-002-openbao-kv-v2.md)다.
+[SEC-002 OpenBao KV v2](domains/security/features/SEC-002-openbao-kv-v2.md)의 완료 계획·기록21개는 사용자 결정으로 [phase013](../.tasks/phase013/task-list.md)에 보관했다. D-017의 P-06 [보관 실행 계획](../.tasks/phase014/plan.md)과 [실측 결과](../docs/load-performance.md)는 부하 검증·commit I/O 개선의 근거를 연결한다.
 [D-007/014](decisions/decisions.md#d-007)로 backend·Agent 직접 조회·AppRole/준비별 단기 인증을 확정했다.
-구현은 S-00의 안전 contract·기술 한도·격리 시험 조건부터 진행하며 아직 provider 연결/인수는 실행하지 않았다.
-전체 부하 허용치와 미지원 결과 경로의 출시 정책은
-[D-008–D-009](decisions/decisions.md#pending-decisions)에서 해당 단계 전에 결정한다.
+안전 파일·persistent Agent·metadata 보고를 연결하고 제한된 실제 HTTPS/두 Linux의 실패·교체·중단/receipt·비노출 인수를 완료했다. D-008의16Agent 부하 인수도 통과했다.
+P-06 완료 기록18개는 [D-018](decisions/decisions.md#d-018)에 따라 phase014로 이동 보관했다.
+[Web Admin 타입 안정화 계획](../.tasks/phase015/plan.md)은 로컬 인수를 완료했다. 착수 전1662개 진단은 역사적 기준선으로 보존한다.
+고정 compiler의 전체 strict0, 독립 API 검사, 실패/회복·CI/publish dependency, 새 공식 binary/실제 Controller 자산과
+native browser1440/1024/768, 전체 local gate·소유 자원 정리를 검증했다. 원격 workflow 실행·manual/registry·publish는 별도 미실행이다.
+기준별 실제 결과와 범위는 [phase015](../.tasks/phase015/task-list.md)에서 확인하며 이 완료를 전체 P-07 출시 인수로 확대하지 않는다.
+완료된 UI-002 기록21개는 D-019로 phase015에 이동 보관했다. 이후 일반 Runbook의 영구 보고·exact replay는
+기존 한도·terminal·비밀 경계를 유지하며 자동·실제 Linux/API/Admin 인수와 소유 자원 정리를 완료했다.
+그21개 기록은 D-020으로 [phase016](../.tasks/phase016/task-list.md)에 보관했다.
+이후 [RES-004](domains/execution/features/RES-004-storage-pressure.md)의 실제 저장 경로 관찰·새 실행 보호 B-1도
+범위 한정 인수를 완료했다. 완료 기록36개는 D-021로 [phase017](../.tasks/phase017/task-list.md)에 보관했다.
+[정책 수정·재검증 A-2](domains/execution/features/RES-003-remediation-verification.md)는 Linux·Chrome 및
+기본 릴리스 검사의 범위 한정 인수를 완료했다. [Linux 테스트 서버 인수](plans/plan.md#p-07)는 GitHub 연동을 제외한 범위에서 완료했다.
+더 큰 운영 규모는 추가 측정으로 검증하며, 미지원 결과 경로의 출시 정책은
+[D-009](decisions/decisions.md#pending-decisions)에서 P-07 단위A/B/C와 출시 지원 판정 전에 결정한다.

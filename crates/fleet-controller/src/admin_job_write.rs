@@ -3,6 +3,7 @@
 
 use super::*;
 use fleet_application::admin_identity::{AdminMutationPrincipal, AdminOperation};
+use fleet_application::storage_admission::NewWorkStorageCheck;
 use fleet_application::{
     AdminCommandCommitError, AdminCommandJobRepository, CommandCreationMetadata,
     CreateAuthorizedCommandJobError, PreparedCommandJob,
@@ -56,6 +57,7 @@ pub(super) fn remediation_error<S>(
 ) -> RemediationHttpError {
     use fleet_application::admin_remediation::AdminRemediationError;
     match error {
+        AdminRemediationError::Storage(error) => RemediationHttpError::Storage(error),
         AdminRemediationError::Access(
             fleet_application::admin_identity::AdminAccessError::NotFound,
         ) => RemediationHttpError::NotFound,
@@ -73,13 +75,14 @@ impl fleet_application::AdminCatalogJobRepository for ControllerStore {
         principal: &AdminMutationPrincipal,
         operation: &dyn AdminOperation,
         creation: fleet_application::CatalogRunbookJobCreation<'_>,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<
         fleet_application::CatalogRunbookJobCreationOutcome,
         fleet_application::AdminJobCommitError<fleet_store::StoreError>,
     > {
         match self {
             Self::Sqlite(store) => {
-                store.commit_admin_catalog_job_record(principal, operation, creation)
+                store.commit_admin_catalog_job_record(principal, operation, creation, storage)
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(store) => store
@@ -89,7 +92,7 @@ impl fleet_application::AdminCatalogJobRepository for ControllerStore {
                         fleet_application::admin_identity::AdminAccessError::Unavailable,
                     )
                 })?
-                .commit_admin_catalog_job_record(principal, operation, creation),
+                .commit_admin_catalog_job_record(principal, operation, creation, storage),
         }
     }
 }
@@ -102,10 +105,11 @@ impl AdminCommandJobRepository for ControllerStoreRef<'_> {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), AdminCommandCommitError<Self::Error>> {
         match self {
             Self::Sqlite(store) => {
-                store.commit_admin_command_record(principal, operation, creation, metadata)
+                store.commit_admin_command_record(principal, operation, creation, metadata, storage)
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(store) => store
@@ -115,7 +119,7 @@ impl AdminCommandJobRepository for ControllerStoreRef<'_> {
                         fleet_application::admin_identity::AdminAccessError::Unavailable,
                     )
                 })?
-                .commit_admin_command_record(principal, operation, creation, metadata),
+                .commit_admin_command_record(principal, operation, creation, metadata, storage),
         }
     }
 }
@@ -124,6 +128,9 @@ pub(super) fn command_error(
     error: CreateAuthorizedCommandJobError<fleet_store::StoreError, fleet_core::IdentityError>,
 ) -> CreateCommandJobHttpError {
     match error {
+        CreateAuthorizedCommandJobError::Commit(AdminCommandCommitError::Storage(error)) => {
+            CreateCommandJobHttpError::Storage(error)
+        }
         CreateAuthorizedCommandJobError::Operation(error)
         | CreateAuthorizedCommandJobError::Commit(AdminCommandCommitError::Authorization(error)) => {
             CreateCommandJobHttpError::Authorization(error)
@@ -187,6 +194,9 @@ pub(super) fn approval_error(
     error: fleet_application::admin_approval::AdminApprovalError,
 ) -> CreateCommandJobHttpError {
     match error {
+        fleet_application::admin_approval::AdminApprovalError::Storage(error) => {
+            CreateCommandJobHttpError::Storage(error)
+        }
         fleet_application::admin_approval::AdminApprovalError::Access(error) => {
             CreateCommandJobHttpError::Authorization(error)
         }
@@ -204,11 +214,12 @@ impl fleet_application::AdminStructuredJobRepository for ControllerStoreRef<'_> 
         operation: &dyn AdminOperation,
         creation: &fleet_application::PreparedStructuredJob,
         metadata: &fleet_application::JobCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), fleet_application::AdminJobCommitError<Self::Error>> {
         match self {
-            Self::Sqlite(store) => {
-                store.commit_admin_structured_job_record(principal, operation, creation, metadata)
-            }
+            Self::Sqlite(store) => store.commit_admin_structured_job_record(
+                principal, operation, creation, metadata, storage,
+            ),
             #[cfg(feature = "postgres")]
             Self::Postgres(store) => store
                 .try_borrow_mut()
@@ -217,7 +228,9 @@ impl fleet_application::AdminStructuredJobRepository for ControllerStoreRef<'_> 
                         fleet_application::admin_identity::AdminAccessError::Unavailable,
                     )
                 })?
-                .commit_admin_structured_job_record(principal, operation, creation, metadata),
+                .commit_admin_structured_job_record(
+                    principal, operation, creation, metadata, storage,
+                ),
         }
     }
 }
@@ -229,6 +242,9 @@ pub(super) fn structured_error(
 ) -> CreateCommandJobHttpError {
     use fleet_application::{AdminJobCommitError, AdminStructuredJobError};
     match error {
+        AdminStructuredJobError::Commit(AdminJobCommitError::Storage(error)) => {
+            CreateCommandJobHttpError::Storage(error)
+        }
         AdminStructuredJobError::Operation(error)
         | AdminStructuredJobError::Commit(AdminJobCommitError::Authorization(error)) => {
             CreateCommandJobHttpError::Authorization(error)
@@ -240,6 +256,7 @@ pub(super) fn structured_error(
             unavailable_structured()
         }
         AdminStructuredJobError::Drift(error) => match error {
+            CreateDriftCheckJobError::Storage(error) => CreateCommandJobHttpError::Storage(error),
             CreateDriftCheckJobError::Domain(error) => {
                 CreateCommandJobHttpError::BadRequest(error.to_string())
             }

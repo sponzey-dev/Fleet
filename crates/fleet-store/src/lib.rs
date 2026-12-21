@@ -1,3 +1,7 @@
+//! Repository adapters keep canonical writes behind Application ports.
+//! File stores establish durable pager policy at open so live handlers cannot
+//! weaken it; the separately owned Agent journal retains its own policy.
+
 mod admin_approval;
 mod admin_cancel;
 mod admin_command_creation;
@@ -10,12 +14,21 @@ mod catalog_job_creation;
 mod controller_delivery_identity;
 mod controller_inbox;
 mod controller_receipts;
+mod dispatch_claim;
 mod output_read;
 #[cfg(test)]
 mod output_read_rehearsal;
+#[cfg(test)]
+mod sqlite_commit_tests;
 pub mod sqlite_snapshot;
 #[cfg(test)]
 mod sqlite_snapshot_tests;
+pub mod storage_monitor;
+pub mod storage_observation;
+mod trusted_drift_creation;
+#[cfg(test)]
+mod trusted_drift_storage_tests;
+mod verification_job_creation;
 
 use fleet_application::{
     AdminTokenRecord as AppAdminTokenRecord, AdminTokenRepository, AgentCapabilityRepository,
@@ -89,6 +102,7 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 28;
 pub enum StoreError {
     DuplicateAgent,
     AssignmentOwnershipMismatch,
+    DriftEvidenceProvenanceMismatch,
     ConstraintViolation(String),
     NotFound,
     Sqlite(rusqlite::Error),
@@ -104,6 +118,10 @@ impl PartialEq for StoreError {
                 | (
                     Self::AssignmentOwnershipMismatch,
                     Self::AssignmentOwnershipMismatch
+                )
+                | (
+                    Self::DriftEvidenceProvenanceMismatch,
+                    Self::DriftEvidenceProvenanceMismatch
                 )
                 | (Self::NotFound, Self::NotFound)
                 | (Self::ConstraintViolation(_), Self::ConstraintViolation(_))
@@ -1286,9 +1304,37 @@ impl RetentionCleanupSummary {
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        // WAL-reset corruption was fixed in SQLite 3.51.3. The workspace uses
+        // that corrected bundled engine rather than relying on a host library.
+        if rusqlite::version_number() < 3_051_003 {
+            return Err(StoreError::Domain(
+                "SQLite version lacks the required WAL-reset fix".into(),
+            ));
+        }
         let connection = Connection::open(path)?;
         let store = Self { connection };
         store.migrate()?;
+        // Configure once after migration/newer-schema validation. FULL keeps a
+        // sync at every commit; automatic checkpoints retain SQLite's default.
+        store
+            .connection
+            .pragma_update(None, "journal_mode", "WAL")?;
+        store
+            .connection
+            .pragma_update(None, "synchronous", "FULL")?;
+        let mode: String = store
+            .connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        let synchronous: i64 = store
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        // SQLite's explicit :memory: open remains ephemeral; file-backed stores
+        // must actually activate WAL rather than silently using another mode.
+        if !matches!(mode.as_str(), "wal" | "memory") || synchronous != 2 {
+            return Err(StoreError::Domain(
+                "SQLite WAL/FULL bootstrap policy is unavailable".into(),
+            ));
+        }
         Ok(store)
     }
 
@@ -3004,27 +3050,7 @@ impl SqliteStore {
         provenance: Option<&DriftJobProvenance>,
     ) -> Result<(), StoreError> {
         self.run_sqlite_transaction(|| {
-            self.connection.execute(
-                "INSERT INTO jobs (
-                    id, status, risk, approval_requirement, timeout_ms,
-                    drift_policy_document, drift_policy_id, drift_policy_version, drift_purpose
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    job.id().as_str(),
-                    job_status_to_str(job.status()),
-                    task_risk_to_str(job.risk()),
-                    approval_requirement_to_str(job.approval_requirement()),
-                    job.timeout().as_millis() as i64,
-                    task.policy_document(),
-                    provenance.map(|value| value.policy_id.as_str()),
-                    provenance.map(|value| i64::from(value.policy_version)),
-                    provenance.map(|value| value.purpose.as_str()),
-                ],
-            )?;
-            for assignment in assignments {
-                sqlite_insert_task_assignment_in_connection(&self.connection, assignment)?;
-            }
-            Ok(())
+            self.persist_trusted_drift_effects(job, task, assignments, provenance)
         })
     }
 
@@ -3042,43 +3068,7 @@ impl SqliteStore {
                     created: false,
                 });
             }
-            self.connection.execute(
-                "INSERT INTO jobs (
-                    id, status, risk, approval_requirement, timeout_ms,
-                    drift_policy_document, drift_policy_id, drift_policy_version, drift_purpose
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    input.job.id().as_str(),
-                    job_status_to_str(input.job.status()),
-                    task_risk_to_str(input.job.risk()),
-                    approval_requirement_to_str(input.job.approval_requirement()),
-                    input.job.timeout().as_millis() as i64,
-                    input.task.policy_document(),
-                    input.provenance.policy_id.as_str(),
-                    i64::from(input.provenance.policy_version),
-                    input.provenance.purpose.as_str(),
-                ],
-            )?;
-            sqlite_insert_task_assignment_in_connection(&self.connection, &input.assignment)?;
-            let inserted = self.connection.execute(
-                "INSERT INTO remediation_verification_jobs (remediation_id, job_id, created_at)
-                 VALUES (?1, ?2, ?3)",
-                params![
-                    input.remediation_id.as_str(),
-                    input.job.id().as_str(),
-                    system_time_to_unix_secs(input.audit.occurred_at),
-                ],
-            )?;
-            if inserted != 1 {
-                return Err(StoreError::Domain(
-                    "remediation verification correlation was not created".to_owned(),
-                ));
-            }
-            self.insert_audit(&input.audit)?;
-            Ok(AppRemediationVerificationJobSave {
-                job_id: input.job.id().as_str().to_owned(),
-                created: true,
-            })
+            self.persist_new_verification_effects(input)
         })
     }
 
@@ -3098,10 +3088,30 @@ impl SqliteStore {
                 return Err(StoreError::NotFound);
             }
             let evidence_exists = self.connection.query_row(
-                "SELECT 1 FROM drift_reports
-                 WHERE id = ?1 AND agent_id = ?2 AND job_id = ?3 AND task_id = ?4
-                   AND policy_id = ?5 AND policy_version = ?6
-                   AND purpose = 'remediation_verification' AND status = 'compliant'",
+                "SELECT 1 FROM drift_reports AS evidence
+                 JOIN remediation_verification_jobs AS verification_job
+                   ON verification_job.job_id = evidence.job_id
+                  AND verification_job.remediation_id = ?8
+                  AND verification_job.job_id = ?3
+                 JOIN task_assignments AS verification_assignment
+                   ON verification_assignment.job_id = verification_job.job_id
+                  AND verification_assignment.id = evidence.task_id
+                  AND verification_assignment.agent_id = evidence.agent_id
+                 JOIN task_assignments AS execution_assignment
+                   ON execution_assignment.job_id = ?9
+                  AND execution_assignment.agent_id = ?2
+                 WHERE evidence.id = ?1 AND evidence.agent_id = ?2
+                   AND evidence.job_id = ?3 AND evidence.task_id = ?4
+                   AND evidence.policy_id = ?5 AND evidence.policy_version = ?6
+                   AND evidence.policy_name = ?7
+                   AND evidence.purpose = 'remediation_verification'
+                   AND evidence.status = 'compliant'
+                   AND verification_assignment.status = 'succeeded'
+                   AND verification_assignment.completed_at IS NOT NULL
+                   AND execution_assignment.status = 'succeeded'
+                   AND execution_assignment.completed_at IS NOT NULL
+                   AND evidence.checked_at >= execution_assignment.completed_at
+                   AND verification_job.created_at >= execution_assignment.completed_at",
                 params![
                     evidence_report_id.as_i64(),
                     remediation.agent_id,
@@ -3109,6 +3119,9 @@ impl SqliteStore {
                     verification_task_id,
                     remediation.policy_id,
                     remediation.policy_version.map(i64::from),
+                    remediation.policy_name,
+                    remediation.id,
+                    remediation.job_id,
                 ],
                 |row| row.get::<_, i64>(0),
             ).optional()?;
@@ -4775,7 +4788,18 @@ impl SqliteStore {
         &self,
         limit: usize,
     ) -> Result<Vec<AppRemediationRequestRecord>, StoreError> {
+        self.list_pending_remediation_verification_recovery_after(None, limit)
+    }
+
+    /// A read-only continuation over the same preserved backlog and ordering.
+    pub fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<AppRemediationRequestRecord>, StoreError> {
         let limit = limit.clamp(1, 100);
+        let after_time = after.map(|position| system_time_to_unix_secs(position.created_at));
+        let after_id = after.map(|position| position.id.as_str());
         let mut statement = self.connection.prepare(
             "SELECT remediation_requests.id, remediation_requests.policy_id,
                     remediation_requests.policy_name, remediation_requests.agent_id,
@@ -4789,16 +4813,22 @@ impl SqliteStore {
                ON remediation_verification_jobs.remediation_id = remediation_requests.id
              WHERE remediation_requests.status = 'succeeded_pending_verify'
                AND remediation_verification_jobs.remediation_id IS NULL
+               AND (?2 IS NULL OR remediation_requests.created_at > ?2
+                    OR (remediation_requests.created_at = ?2 AND remediation_requests.id > ?3))
              ORDER BY remediation_requests.created_at, remediation_requests.id
              LIMIT ?1",
         )?;
         statement
-            .query_map(params![limit], row_to_remediation_request_record)?
+            .query_map(
+                params![limit, after_time, after_id],
+                row_to_remediation_request_record,
+            )?
             .collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
 
-    /// Returns only bounded candidates with a successful final and fresh, policy-bound evidence.
+    /// Returns only bounded candidates with successful execution and verification finals, a
+    /// verification job created no earlier than execution completion, and correlated evidence.
     pub fn list_pending_remediation_verification_resolution_records(
         &self,
         limit: usize,
@@ -4828,13 +4858,14 @@ impl SqliteStore {
                AND verification_assignment.completed_at IS NOT NULL
                AND execution_assignment.status = 'succeeded'
                AND execution_assignment.completed_at IS NOT NULL
+               AND evidence.checked_at >= execution_assignment.completed_at
+               AND verification_job.created_at >= execution_assignment.completed_at
                AND evidence.agent_id = remediation.agent_id
                AND evidence.policy_id = remediation.policy_id
                AND evidence.policy_name = remediation.policy_name
                AND evidence.policy_version = remediation.policy_version
                AND evidence.purpose = 'remediation_verification'
                AND evidence.status = 'compliant'
-               AND evidence.checked_at > execution_assignment.completed_at
                AND origin.resolved_at IS NULL
              ORDER BY verification_assignment.job_id, verification_assignment.id
              LIMIT ?1",
@@ -7938,6 +7969,22 @@ impl CommandJobRepository for PostgresStore {
 
 #[cfg(feature = "postgres")]
 impl DriftCheckJobRepository for PostgresStore {
+    fn commit_new_drift_check_job(
+        &mut self,
+        job: Job,
+        task: &DriftCheckTask,
+        assignments: &[TaskEnvelope],
+        provenance: Option<&DriftJobProvenance>,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        (),
+        fleet_application::storage_admission::NewJobCommitError<
+            <Self as TaskAssignmentRepository>::Error,
+        >,
+    > {
+        self.commit_new_drift_check_job_record(&job, task, assignments, provenance, storage)
+    }
+
     fn save_drift_check_job(
         &mut self,
         job: Job,
@@ -7984,30 +8031,13 @@ impl DriftCheckJobRepository for PostgresStore {
         let mut transaction = client
             .transaction()
             .map_err(|_| postgres_error("postgres transaction failed"))?;
-        transaction
-            .execute(
-                "INSERT INTO jobs (
-                    id, status, risk, approval_requirement, timeout_ms,
-                    drift_policy_document, drift_policy_id, drift_policy_version, drift_purpose
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &job.id().as_str(),
-                    &job_status_to_str(job.status()),
-                    &task_risk_to_str(job.risk()),
-                    &approval_requirement_to_str(job.approval_requirement()),
-                    &(job.timeout().as_millis() as i64),
-                    &task.policy_document(),
-                    &provenance.map(|value| value.policy_id.as_str()),
-                    &provenance.map(|value| i64::from(value.policy_version)),
-                    &provenance.map(|value| value.purpose.as_str()),
-                ],
-            )
-            .map_err(|error| {
-                postgres_constraint_or_context(error, "postgres drift job insert failed")
-            })?;
-        for assignment in assignments {
-            postgres_insert_task_assignment_in_transaction(&mut transaction, assignment)?;
-        }
+        trusted_drift_creation::persist_postgres_trusted_drift_effects(
+            &mut transaction,
+            &job,
+            task,
+            assignments,
+            provenance,
+        )?;
         transaction
             .commit()
             .map_err(|_| postgres_error("postgres transaction commit failed"))?;
@@ -8138,6 +8168,15 @@ impl RunbookJobRepository for PostgresStore {
 impl DispatchAssignmentRepository for PostgresStore {
     type Error = StoreError;
 
+    fn claim_new_assignment_for_dispatch(
+        &mut self,
+        envelope: &TaskEnvelope,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<fleet_application::AssignmentDispatchClaim, Self::Error> {
+        self.claim_new_task_assignment_for_dispatch(envelope, storage, clock)
+    }
+
     fn list_pending_assignments(
         &self,
         agent_id: Option<&AgentId>,
@@ -8179,19 +8218,10 @@ impl DispatchAssignmentRepository for PostgresStore {
         task_id: &TaskId,
         now: SystemTime,
         reason: &str,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+        atomic_audit: Option<&AuditEvent>,
     ) -> Result<(), Self::Error> {
-        let job_id = postgres_find_task_assignment_job_id(self, task_id.as_str())?;
-        let changed = postgres_update_active_task_assignment_status(
-            self,
-            task_id.as_str(),
-            AssignmentStatus::Rejected,
-            now,
-            Some(reason),
-        )?;
-        if changed && let Some(job_id) = job_id {
-            postgres_recompute_job_status_from_assignments(self, &job_id)?;
-        }
-        Ok(())
+        self.reject_dispatch_assignment_atomic(task_id, now, reason, remediation, atomic_audit)
     }
 
     fn mark_assignment_dispatched(
@@ -8232,9 +8262,20 @@ impl DispatchAssignmentRepository for PostgresStore {
         Ok(())
     }
 
-    fn mark_job_expired(&mut self, job_id: &JobId, _now: SystemTime) -> Result<(), Self::Error> {
-        postgres_update_job_status(self, job_id.as_str(), JobStatus::Expired)?;
-        Ok(())
+    fn find_dispatch_remediation(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<AppRemediationRequestRecord>, Self::Error> {
+        RemediationRequestRepository::find_remediation_request_by_job_id(self, job_id.as_str())
+    }
+
+    fn mark_job_expired(
+        &mut self,
+        job_id: &JobId,
+        _now: SystemTime,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+    ) -> Result<(), Self::Error> {
+        self.expire_dispatch_job_atomic(job_id, remediation)
     }
 }
 
@@ -8679,6 +8720,16 @@ impl RemediationExecutionPersistenceRepository for PostgresStore {
 
 #[cfg(feature = "postgres")]
 impl RemediationVerificationJobRepository for PostgresStore {
+    fn commit_new_remediation_verification_job(
+        &mut self,
+        input: AppRemediationVerificationJobPersistenceInput,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        AppRemediationVerificationJobSave,
+        fleet_application::storage_admission::NewJobCommitError<StoreError>,
+    > {
+        self.commit_new_remediation_verification_job_record(&input, storage)
+    }
     fn find_remediation_verification_job(
         &self,
         remediation_id: &str,
@@ -8721,55 +8772,14 @@ impl RemediationVerificationJobRepository for PostgresStore {
                 created: false,
             });
         }
-        transaction
-            .execute(
-                "INSERT INTO jobs (
-                    id, status, risk, approval_requirement, timeout_ms,
-                    drift_policy_document, drift_policy_id, drift_policy_version, drift_purpose
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &input.job.id().as_str(),
-                    &job_status_to_str(input.job.status()),
-                    &task_risk_to_str(input.job.risk()),
-                    &approval_requirement_to_str(input.job.approval_requirement()),
-                    &(input.job.timeout().as_millis() as i64),
-                    &input.task.policy_document(),
-                    &input.provenance.policy_id,
-                    &i64::from(input.provenance.policy_version),
-                    &input.provenance.purpose.as_str(),
-                ],
-            )
-            .map_err(|error| {
-                postgres_constraint_or_context(
-                    error,
-                    "postgres remediation verification job insert failed",
-                )
-            })?;
-        postgres_insert_task_assignment_in_transaction(&mut transaction, &input.assignment)?;
-        transaction
-            .execute(
-                "INSERT INTO remediation_verification_jobs (remediation_id, job_id, created_at)
-                 VALUES ($1, $2, $3)",
-                &[
-                    &input.remediation_id,
-                    &input.job.id().as_str(),
-                    &system_time_to_unix_secs(input.audit.occurred_at),
-                ],
-            )
-            .map_err(|error| {
-                postgres_constraint_or_context(
-                    error,
-                    "postgres remediation verification correlation insert failed",
-                )
-            })?;
-        postgres_insert_audit_in_transaction(&mut transaction, &input.audit)?;
+        let saved = verification_job_creation::persist_postgres_verification_effects(
+            &mut transaction,
+            &input,
+        )?;
         transaction
             .commit()
             .map_err(|_| postgres_error("postgres remediation verification commit failed"))?;
-        Ok(AppRemediationVerificationJobSave {
-            job_id: input.job.id().as_str().to_owned(),
-            created: true,
-        })
+        Ok(saved)
     }
 }
 
@@ -8801,10 +8811,30 @@ impl RemediationVerificationResolutionRepository for PostgresStore {
         }
         let evidence_exists = transaction
             .query_opt(
-                "SELECT 1 FROM drift_reports
-                 WHERE id = $1 AND agent_id = $2 AND job_id = $3 AND task_id = $4
-                   AND policy_id = $5 AND policy_version = $6
-                   AND purpose = 'remediation_verification' AND status = 'compliant'",
+                "SELECT 1 FROM drift_reports AS evidence
+                 JOIN remediation_verification_jobs AS verification_job
+                   ON verification_job.job_id = evidence.job_id
+                  AND verification_job.remediation_id = $8
+                  AND verification_job.job_id = $3
+                 JOIN task_assignments AS verification_assignment
+                   ON verification_assignment.job_id = verification_job.job_id
+                  AND verification_assignment.id = evidence.task_id
+                  AND verification_assignment.agent_id = evidence.agent_id
+                 JOIN task_assignments AS execution_assignment
+                   ON execution_assignment.job_id = $9
+                  AND execution_assignment.agent_id = $2
+                 WHERE evidence.id = $1 AND evidence.agent_id = $2
+                   AND evidence.job_id = $3 AND evidence.task_id = $4
+                   AND evidence.policy_id = $5 AND evidence.policy_version = $6
+                   AND evidence.policy_name = $7
+                   AND evidence.purpose = 'remediation_verification'
+                   AND evidence.status = 'compliant'
+                   AND verification_assignment.status = 'succeeded'
+                   AND verification_assignment.completed_at IS NOT NULL
+                   AND execution_assignment.status = 'succeeded'
+                   AND execution_assignment.completed_at IS NOT NULL
+                   AND evidence.checked_at >= execution_assignment.completed_at
+                   AND verification_job.created_at >= execution_assignment.completed_at",
                 &[
                     &evidence_report_id.as_i64(),
                     &remediation.agent_id,
@@ -8812,6 +8842,9 @@ impl RemediationVerificationResolutionRepository for PostgresStore {
                     &verification_task_id,
                     &remediation.policy_id,
                     &remediation.policy_version.map(i64::from),
+                    &remediation.policy_name,
+                    &remediation.id,
+                    &remediation.job_id,
                 ],
             )
             .map_err(|_| {
@@ -8863,6 +8896,14 @@ impl RemediationVerificationResolutionRepository for PostgresStore {
 #[cfg(feature = "postgres")]
 impl RemediationVerificationRecoveryRepository for PostgresStore {
     type Error = StoreError;
+
+    fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<AppRemediationRequestRecord>, Self::Error> {
+        postgres_list_pending_remediation_verification_recovery_after(self, after, limit)
+    }
 
     fn list_pending_remediation_verification_recovery(
         &self,
@@ -9428,6 +9469,15 @@ impl TaskAssignmentRepository for SqliteStore {
 impl DispatchAssignmentRepository for SqliteStore {
     type Error = StoreError;
 
+    fn claim_new_assignment_for_dispatch(
+        &mut self,
+        envelope: &TaskEnvelope,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<fleet_application::AssignmentDispatchClaim, Self::Error> {
+        self.claim_new_task_assignment_for_dispatch(envelope, storage, clock)
+    }
+
     fn list_pending_assignments(
         &self,
         agent_id: Option<&AgentId>,
@@ -9470,18 +9520,10 @@ impl DispatchAssignmentRepository for SqliteStore {
         task_id: &TaskId,
         now: SystemTime,
         reason: &str,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+        atomic_audit: Option<&AuditEvent>,
     ) -> Result<(), Self::Error> {
-        let job_id = self.find_task_assignment_job_id(task_id.as_str())?;
-        let changed = self.update_active_task_assignment_status(
-            task_id.as_str(),
-            AssignmentStatus::Rejected,
-            now,
-            Some(reason),
-        )?;
-        if changed && let Some(job_id) = job_id {
-            self.recompute_job_status_from_assignments(&job_id)?;
-        }
-        Ok(())
+        self.reject_dispatch_assignment_atomic(task_id, now, reason, remediation, atomic_audit)
     }
 
     fn mark_assignment_dispatched(
@@ -9521,9 +9563,20 @@ impl DispatchAssignmentRepository for SqliteStore {
         Ok(())
     }
 
-    fn mark_job_expired(&mut self, job_id: &JobId, _now: SystemTime) -> Result<(), Self::Error> {
-        self.update_job_status(job_id.as_str(), JobStatus::Expired)?;
-        Ok(())
+    fn find_dispatch_remediation(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<AppRemediationRequestRecord>, Self::Error> {
+        self.find_remediation_request_by_job_id_record(job_id.as_str())
+    }
+
+    fn mark_job_expired(
+        &mut self,
+        job_id: &JobId,
+        _now: SystemTime,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+    ) -> Result<(), Self::Error> {
+        self.expire_dispatch_job_atomic(job_id, remediation)
     }
 }
 
@@ -9566,6 +9619,22 @@ impl CommandJobRepository for SqliteStore {
 }
 
 impl DriftCheckJobRepository for SqliteStore {
+    fn commit_new_drift_check_job(
+        &mut self,
+        job: Job,
+        task: &DriftCheckTask,
+        assignments: &[TaskEnvelope],
+        provenance: Option<&DriftJobProvenance>,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        (),
+        fleet_application::storage_admission::NewJobCommitError<
+            <Self as TaskAssignmentRepository>::Error,
+        >,
+    > {
+        self.commit_new_drift_check_job_record(&job, task, assignments, provenance, storage)
+    }
+
     fn save_drift_check_job(
         &mut self,
         job: Job,
@@ -9719,6 +9788,16 @@ impl RemediationExecutionPersistenceRepository for SqliteStore {
 }
 
 impl RemediationVerificationJobRepository for SqliteStore {
+    fn commit_new_remediation_verification_job(
+        &mut self,
+        input: AppRemediationVerificationJobPersistenceInput,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        AppRemediationVerificationJobSave,
+        fleet_application::storage_admission::NewJobCommitError<StoreError>,
+    > {
+        self.commit_new_remediation_verification_job_record(&input, storage)
+    }
     fn find_remediation_verification_job(
         &self,
         remediation_id: &str,
@@ -9758,6 +9837,14 @@ impl RemediationVerificationResolutionRepository for SqliteStore {
 
 impl RemediationVerificationRecoveryRepository for SqliteStore {
     type Error = StoreError;
+
+    fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<AppRemediationRequestRecord>, Self::Error> {
+        SqliteStore::list_pending_remediation_verification_recovery_after(self, after, limit)
+    }
 
     fn list_pending_remediation_verification_recovery(
         &self,
@@ -12036,21 +12123,38 @@ fn postgres_list_pending_remediation_verification_recovery(
     store: &PostgresStore,
     limit: usize,
 ) -> Result<Vec<AppRemediationRequestRecord>, StoreError> {
+    postgres_list_pending_remediation_verification_recovery_after(store, None, limit)
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_list_pending_remediation_verification_recovery_after(
+    store: &PostgresStore,
+    after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+    limit: usize,
+) -> Result<Vec<AppRemediationRequestRecord>, StoreError> {
     let limit = limit.clamp(1, 100) as i64;
+    let after_time = after.map(|position| system_time_to_unix_secs(position.created_at));
+    let after_id = after.map(|position| position.id.as_str());
     let rows = store
         .checkout_client()?
         .query(
-            "SELECT remediation_requests.id, policy_id, policy_name, agent_id, runbook_ref, status,
-                    approval_required, risk_summary, job_id, origin_drift_report_id, policy_version,
+            "SELECT remediation_requests.id, remediation_requests.policy_id,
+                    remediation_requests.policy_name, remediation_requests.agent_id,
+                    remediation_requests.runbook_ref, remediation_requests.status,
+                    remediation_requests.approval_required, remediation_requests.risk_summary,
+                    remediation_requests.job_id, remediation_requests.origin_drift_report_id,
+                    remediation_requests.policy_version,
                     remediation_requests.created_at, remediation_requests.updated_at
              FROM remediation_requests
              LEFT JOIN remediation_verification_jobs
                ON remediation_verification_jobs.remediation_id = remediation_requests.id
              WHERE remediation_requests.status = 'succeeded_pending_verify'
                AND remediation_verification_jobs.remediation_id IS NULL
+               AND ($2::bigint IS NULL OR remediation_requests.created_at > $2
+                    OR (remediation_requests.created_at = $2 AND remediation_requests.id > $3::text))
              ORDER BY remediation_requests.created_at, remediation_requests.id
              LIMIT $1",
-            &[&limit],
+            &[&limit, &after_time, &after_id],
         )
         .map_err(|_| postgres_error("postgres remediation verification recovery list failed"))?;
     rows.into_iter()
@@ -12090,13 +12194,14 @@ fn postgres_list_pending_remediation_verification_resolutions(
                AND verification_assignment.completed_at IS NOT NULL
                AND execution_assignment.status = 'succeeded'
                AND execution_assignment.completed_at IS NOT NULL
+               AND evidence.checked_at >= execution_assignment.completed_at
+               AND verification_job.created_at >= execution_assignment.completed_at
                AND evidence.agent_id = remediation.agent_id
                AND evidence.policy_id = remediation.policy_id
                AND evidence.policy_name = remediation.policy_name
                AND evidence.policy_version = remediation.policy_version
                AND evidence.purpose = 'remediation_verification'
                AND evidence.status = 'compliant'
-               AND evidence.checked_at > execution_assignment.completed_at
                AND origin.resolved_at IS NULL
              ORDER BY verification_assignment.job_id, verification_assignment.id
              LIMIT $1",
@@ -14042,6 +14147,8 @@ CREATE TABLE IF NOT EXISTS agent_log_chunks (
 
 #[cfg(test)]
 mod tests {
+    pub(crate) mod dispatch_claim_tests;
+    pub(crate) mod verification_storage_tests;
     use super::*;
     use fleet_application::delivery::{
         CommitControllerInboxEvidence, CommitControllerInboxFinal, CommitControllerInboxOutput,
@@ -14071,6 +14178,45 @@ mod tests {
              VALUES ('task-1', 'job-1', 'agent-1', 'nonce-inbox', 'hash', 'signature', 9999999999);"
         ).unwrap();
         store.controller_delivery_identity().unwrap().namespace
+    }
+
+    #[test]
+    fn sqlite_secret_report_policy_reads_only_exact_canonical_assignment_scope() {
+        use fleet_application::secret_report_policy::{
+            ControllerReportSecretPolicyQuery, StoredReportTask,
+        };
+        let store = SqliteStore::in_memory().unwrap();
+        let namespace = inbox_fixture(&store);
+        let document = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: secret-policy\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /private-test/value\n      content: token={{ token }}\n      secretRefs: token=secret://fixture/value\n";
+        store
+            .connection
+            .execute(
+                "UPDATE jobs SET runbook_document=?1 WHERE id='job-1'",
+                params![document],
+            )
+            .unwrap();
+        let key = ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "final").unwrap();
+        assert!(
+            matches!(store.stored_report_task(&key).unwrap(), Some(StoredReportTask::RunbookDocument(body)) if body == document)
+        );
+        for wrong in [
+            ReportKey::new("foreign", "agent-1", "job-1", "task-1", "final").unwrap(),
+            ReportKey::new(&namespace, "agent-other", "job-1", "task-1", "final").unwrap(),
+            ReportKey::new(&namespace, "agent-1", "job-other", "task-1", "final").unwrap(),
+        ] {
+            assert!(store.stored_report_task(&wrong).unwrap().is_none());
+        }
+        store
+            .connection
+            .execute(
+                "UPDATE jobs SET command_program='echo' WHERE id='job-1'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store.stored_report_task(&key).is_err(),
+            "ambiguous stored task kinds fail closed"
+        );
     }
 
     fn assignment_recovery_fixture(
@@ -14293,6 +14439,7 @@ mod tests {
             &candidate,
             InterruptedExecution::OutcomeUnknown,
             UNIX_EPOCH + Duration::from_secs(401),
+            None,
         )
         .unwrap();
 
@@ -14816,6 +14963,205 @@ mod tests {
         assert_eq!(assignment_status, "canceled");
         let inbox_status: String = store.connection.query_row("SELECT status FROM controller_report_inbox WHERE report_id = 'verification-final-retry'", [], |row| row.get(0)).unwrap();
         assert_eq!(inbox_status, "pending_effects");
+    }
+
+    #[test]
+    fn sqlite_secret_late_metadata_preserves_terminal_artifacts_and_atomic_disposition() {
+        use fleet_application::delivery::ControllerPreparedArtifact;
+        for canceled in [false, true] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let namespace = inbox_fixture(&store);
+            let document = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: secret-late\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /private-test/value\n      content: token={{ token }}\n      secretRefs: token=secret://fixture/value\n";
+            let terminal = if canceled { "canceled" } else { "failed" };
+            let previous_error = if canceled {
+                "operator requested cancel"
+            } else {
+                "execution_outcome_unknown"
+            };
+            store
+                .connection
+                .execute(
+                    "UPDATE jobs SET status=?1, runbook_document=?2 WHERE id='job-1'",
+                    params![terminal, document],
+                )
+                .unwrap();
+            store.connection.execute("UPDATE task_assignments SET status=?1, last_error=?2, completed_at=100, dispatched_at=90 WHERE id='task-1'", params![terminal, previous_error]).unwrap();
+            let existing = RenderedArtifactMetadata::new(
+                ArtifactId::new("artifact-existing").unwrap(),
+                JobId::new("job-1").unwrap(),
+                AgentId::new("agent-1").unwrap(),
+                TaskId::new("task-1").unwrap(),
+                "/private-test/value",
+                ArtifactChecksum::sha256("a".repeat(64)).unwrap(),
+                3,
+                ArtifactRetentionClass::RenderedTemplate,
+                UNIX_EPOCH,
+            )
+            .unwrap();
+            store
+                .save_rendered_artifact_metadata_record(&existing)
+                .unwrap();
+            let mut late = existing.clone();
+            late.checksum = ArtifactChecksum::sha256("b".repeat(64)).unwrap();
+            late.size_bytes = 7;
+            let key =
+                ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "secret-late").unwrap();
+            let body = b"body-free-late-metadata".to_vec();
+            let report =
+                ControllerInboxReport::new(key.clone(), ReportClass::FinalResult, body.clone());
+            StageControllerInboxReport::execute(&mut store, "agent-1", &namespace, 1024, &report)
+                .unwrap();
+            let effect = ControllerInboxFinalEffect::new(
+                key,
+                body,
+                AssignmentStatus::Succeeded,
+                UNIX_EPOCH + Duration::from_secs(101),
+                None,
+                1,
+            )
+            .with_prepared_artifacts(vec![ControllerPreparedArtifact::new(late, None)])
+            .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
+                0, 0, false,
+            ));
+            let action = if canceled {
+                "assignment_canceled_final_result_received"
+            } else {
+                "assignment_late_final_result_received"
+            };
+            store.connection.execute_batch(&format!("CREATE TRIGGER secret_late_audit_fault BEFORE INSERT ON audit_events WHEN NEW.action='{action}' BEGIN SELECT RAISE(FAIL, 'injected audit fault'); END;")).unwrap();
+            assert!(CommitControllerInboxFinal::execute(&mut store, &effect).is_err());
+            store.connection.execute_batch("DROP TRIGGER secret_late_audit_fault; CREATE TRIGGER secret_late_marker_fault BEFORE UPDATE ON controller_report_inbox WHEN OLD.report_id='secret-late' BEGIN SELECT RAISE(FAIL, 'injected marker fault'); END;").unwrap();
+            assert!(CommitControllerInboxFinal::execute(&mut store, &effect).is_err());
+            assert!(
+                store
+                    .list_audit_events_by_category(AuditCategory::Job, 50)
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.action != action)
+            );
+            store
+                .connection
+                .execute_batch("DROP TRIGGER secret_late_marker_fault")
+                .unwrap();
+            assert!(matches!(
+                CommitControllerInboxFinal::execute(&mut store, &effect).unwrap(),
+                InboxEffectOutcome::LateDispositionCommitted(_)
+            ));
+            assert!(matches!(
+                CommitControllerInboxFinal::execute(&mut store, &effect).unwrap(),
+                InboxEffectOutcome::AlreadyCommitted(_)
+            ));
+            assert_eq!(
+                store
+                    .find_task_assignment_status("task-1")
+                    .unwrap()
+                    .as_deref(),
+                Some(terminal)
+            );
+            assert_eq!(
+                store.find_job_status_value("job-1").unwrap().as_deref(),
+                Some(terminal)
+            );
+            assert_eq!(
+                store
+                    .list_rendered_artifact_metadata_for_job("job-1")
+                    .unwrap(),
+                vec![existing]
+            );
+            let last_error: String = store
+                .connection
+                .query_row(
+                    "SELECT last_error FROM task_assignments WHERE id='task-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(last_error, previous_error);
+            assert_eq!(
+                store
+                    .list_audit_events_by_category(AuditCategory::Job, 50)
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.action == action)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_secret_late_metadata_refuses_public_or_body_bearing_effects() {
+        use fleet_application::delivery::ControllerPreparedArtifact;
+        for public in [false, true] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let namespace = inbox_fixture(&store);
+            let mut document = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: guarded-late\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /private-test/value\n      content: public\n".to_owned();
+            if !public {
+                document.push_str("      secretRefs: unused=secret://fixture/value\n");
+            }
+            store
+                .connection
+                .execute(
+                    "UPDATE jobs SET status='failed', runbook_document=?1 WHERE id='job-1'",
+                    params![document],
+                )
+                .unwrap();
+            store.connection.execute("UPDATE task_assignments SET status='failed', last_error='execution_outcome_unknown', completed_at=100, dispatched_at=90 WHERE id='task-1'", []).unwrap();
+            let metadata = RenderedArtifactMetadata::new(
+                ArtifactId::new("guarded-artifact").unwrap(),
+                JobId::new("job-1").unwrap(),
+                AgentId::new("agent-1").unwrap(),
+                TaskId::new("task-1").unwrap(),
+                "/private-test/value",
+                ArtifactChecksum::sha256("a".repeat(64)).unwrap(),
+                7,
+                ArtifactRetentionClass::RenderedTemplate,
+                UNIX_EPOCH,
+            )
+            .unwrap();
+            let stored_body = (!public).then(|| AppArtifactStoreRecord {
+                id: metadata.id.clone(),
+                retention_class: metadata.retention_class,
+                checksum: metadata.checksum.clone(),
+                size_bytes: metadata.size_bytes,
+            });
+            let key = ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "guarded").unwrap();
+            let body = b"guarded-late-final".to_vec();
+            StageControllerInboxReport::execute(
+                &mut store,
+                "agent-1",
+                &namespace,
+                1024,
+                &ControllerInboxReport::new(key.clone(), ReportClass::FinalResult, body.clone()),
+            )
+            .unwrap();
+            let effect = ControllerInboxFinalEffect::new(
+                key,
+                body,
+                AssignmentStatus::Succeeded,
+                UNIX_EPOCH + Duration::from_secs(101),
+                None,
+                1,
+            )
+            .with_prepared_artifacts(vec![ControllerPreparedArtifact::new(metadata, stored_body)])
+            .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
+                0, 0, false,
+            ));
+            assert!(CommitControllerInboxFinal::execute(&mut store, &effect).is_err());
+            assert_eq!(
+                store
+                    .find_task_assignment_status("task-1")
+                    .unwrap()
+                    .as_deref(),
+                Some("failed")
+            );
+            assert!(
+                store
+                    .list_rendered_artifact_metadata_for_job("job-1")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -16136,6 +16482,385 @@ mod tests {
                 .any(|event| event.action == "job_max_failures_reached")
         );
         assert!(audits.iter().any(|event| event.action == "job_failed"));
+    }
+
+    #[test]
+    fn sqlite_late_artifact_rejects_ineligible_terminal_and_accepts_dispatched_remediation() {
+        use fleet_application::delivery::CommitControllerInboxArtifactFinal;
+        let document = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: public\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /owned-only/config\n      content: value\n";
+        for (status, reason, dispatched, remediation) in [
+            ("failed", "execution_error", true, false),
+            ("expired", "execution_outcome_unknown", true, false),
+            ("rejected", "execution_outcome_unknown", true, false),
+            ("succeeded", "", true, false),
+            ("canceled", "operator cancel", false, false),
+            ("failed", "execution_outcome_unknown", true, true),
+        ] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let namespace = inbox_fixture(&store);
+            store
+                .connection
+                .execute(
+                    "UPDATE jobs SET status=?1,runbook_document=?2 WHERE id='job-1'",
+                    params![status, document],
+                )
+                .unwrap();
+            store.connection.execute("UPDATE task_assignments SET status=?1,last_error=?2,dispatched_at=?3,completed_at=100 WHERE id='task-1'",params![status,reason,dispatched.then_some(90)]).unwrap();
+            if remediation {
+                store.connection.execute_batch("INSERT INTO remediation_requests(id,policy_id,policy_name,agent_id,runbook_ref,status,approval_required,risk_summary,job_id,created_at,updated_at) VALUES('owned-remediation','owned-policy','fixture','agent-1','fixture','running',1,'safe','job-1',0,0)").unwrap();
+            }
+            let metadata = RenderedArtifactMetadata::new(
+                ArtifactId::new("rejected-late-artifact").unwrap(),
+                JobId::new("job-1").unwrap(),
+                AgentId::new("agent-1").unwrap(),
+                TaskId::new("task-1").unwrap(),
+                "/owned-only/config",
+                ArtifactChecksum::sha256("a".repeat(64)).unwrap(),
+                7,
+                ArtifactRetentionClass::RenderedTemplate,
+                UNIX_EPOCH,
+            )
+            .unwrap();
+            let key =
+                ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "final-result").unwrap();
+            let bytes = b"validated late interface report".to_vec();
+            let report =
+                ControllerInboxReport::new(key.clone(), ReportClass::FinalResult, bytes.clone());
+            StageControllerInboxReport::execute(&mut store, "agent-1", &namespace, 1024, &report)
+                .unwrap();
+            let effect = ControllerInboxFinalEffect::new(
+                key,
+                bytes,
+                AssignmentStatus::Succeeded,
+                UNIX_EPOCH,
+                None,
+                1,
+            )
+            .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
+                0, 0, false,
+            ));
+            let outcome = CommitControllerInboxArtifactFinal::execute(
+                &mut store,
+                &effect,
+                &[metadata],
+                &mut || panic!("late report must not put"),
+            );
+            if remediation {
+                assert!(matches!(
+                    outcome.unwrap(),
+                    InboxEffectOutcome::LateDispositionCommitted(_)
+                ));
+                assert!(
+                    LoadPendingFinalReports::execute(&store, 1)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    store
+                        .find_remediation_request_record("owned-remediation")
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "running"
+                );
+            } else {
+                assert!(outcome.is_err());
+                assert_eq!(
+                    LoadPendingFinalReports::execute(&store, 1).unwrap(),
+                    vec![report]
+                );
+            }
+            assert_eq!(
+                store
+                    .find_task_assignment_status("task-1")
+                    .unwrap()
+                    .as_deref(),
+                Some(status)
+            );
+            assert!(
+                store
+                    .list_rendered_artifact_metadata_for_job("job-1")
+                    .unwrap()
+                    .is_empty()
+            );
+            let audits = store
+                .list_audit_events_by_category(AuditCategory::Job, 50)
+                .unwrap();
+            let late_audits = audits
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.action.as_str(),
+                        "assignment_late_final_result_received"
+                            | "assignment_canceled_final_result_received"
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(late_audits.len(), usize::from(remediation));
+            if remediation {
+                assert!(matches!(late_audits[0].value, AuditValue::Redacted));
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_ordinary_late_artifact_disposition_is_atomic_and_never_prepares_bodies() {
+        use fleet_application::delivery::CommitControllerInboxArtifactFinal;
+        let document = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: public\nselector: role=web\nsteps:\n  - id: template\n    file.template:\n      dest: /owned-only/config\n      content: value\n";
+        for canceled in [false, true] {
+            let mut store = SqliteStore::in_memory().unwrap();
+            let namespace = inbox_fixture(&store);
+            let (status, reason, action) = if canceled {
+                (
+                    "canceled",
+                    "operator cancel",
+                    "assignment_canceled_final_result_received",
+                )
+            } else {
+                (
+                    "failed",
+                    "execution_outcome_unknown",
+                    "assignment_late_final_result_received",
+                )
+            };
+            store
+                .connection
+                .execute(
+                    "UPDATE jobs SET status=?1,runbook_document=?2 WHERE id='job-1'",
+                    params![status, document],
+                )
+                .unwrap();
+            store.connection.execute("UPDATE task_assignments SET status=?1,last_error=?2,dispatched_at=90,completed_at=100 WHERE id='task-1'",params![status,reason]).unwrap();
+            let metadata = RenderedArtifactMetadata::new(
+                ArtifactId::new("new-late-artifact").unwrap(),
+                JobId::new("job-1").unwrap(),
+                AgentId::new("agent-1").unwrap(),
+                TaskId::new("task-1").unwrap(),
+                "/owned-only/config",
+                ArtifactChecksum::sha256("a".repeat(64)).unwrap(),
+                7,
+                ArtifactRetentionClass::RenderedTemplate,
+                UNIX_EPOCH,
+            )
+            .unwrap();
+            let key =
+                ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "final-result").unwrap();
+            let bytes = b"validated late body from interface".to_vec();
+            let report =
+                ControllerInboxReport::new(key.clone(), ReportClass::FinalResult, bytes.clone());
+            StageControllerInboxReport::execute(&mut store, "agent-1", &namespace, 1024, &report)
+                .unwrap();
+            let effect = ControllerInboxFinalEffect::new(
+                key,
+                bytes,
+                AssignmentStatus::Succeeded,
+                UNIX_EPOCH + Duration::from_secs(101),
+                None,
+                1,
+            )
+            .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
+                0, 0, false,
+            ));
+            let plan = vec![metadata];
+            for trigger in [
+                format!("CREATE TRIGGER fail_late_effect BEFORE INSERT ON audit_events WHEN NEW.action='{action}' BEGIN SELECT RAISE(FAIL,'owned audit fault'); END;"),
+                "CREATE TRIGGER fail_late_effect BEFORE UPDATE ON controller_report_inbox WHEN OLD.report_id='final-result' BEGIN SELECT RAISE(FAIL,'owned marker fault'); END;".to_owned(),
+            ] {
+                store.connection.execute_batch(&trigger).unwrap();
+                assert!(CommitControllerInboxArtifactFinal::execute(&mut store,&effect,&plan,&mut ||panic!("late report cannot prepare artifacts")).is_err());
+                assert_eq!(LoadPendingFinalReports::execute(&store,1).unwrap(),vec![report.clone()]);
+                assert!(store.list_audit_events_by_category(AuditCategory::Job,50).unwrap().iter().all(|event|event.action!=action));
+                assert_eq!(store.find_task_assignment_status("task-1").unwrap().as_deref(),Some(status));
+                store.connection.execute_batch("DROP TRIGGER fail_late_effect").unwrap();
+            }
+            assert!(matches!(
+                CommitControllerInboxArtifactFinal::execute(
+                    &mut store,
+                    &effect,
+                    &plan,
+                    &mut || panic!("late body put")
+                )
+                .unwrap(),
+                InboxEffectOutcome::LateDispositionCommitted(_)
+            ));
+            assert!(matches!(
+                CommitControllerInboxArtifactFinal::execute(
+                    &mut store,
+                    &effect,
+                    &plan,
+                    &mut || panic!("duplicate body put")
+                )
+                .unwrap(),
+                InboxEffectOutcome::AlreadyCommitted(_)
+            ));
+            assert!(
+                store
+                    .list_rendered_artifact_metadata_for_job("job-1")
+                    .unwrap()
+                    .is_empty()
+            );
+            let erased:bool=store.connection.query_row("SELECT body IS NULL FROM controller_report_inbox WHERE report_id='final-result'",[],|row|row.get(0)).unwrap();
+            assert!(erased);
+            let audit = store
+                .list_audit_events_by_category(AuditCategory::Job, 50)
+                .unwrap();
+            assert_eq!(
+                audit.iter().filter(|event| event.action == action).count(),
+                1
+            );
+            assert!(
+                audit
+                    .iter()
+                    .filter(|event| event.action == action)
+                    .all(|event| event.value == AuditValue::Redacted)
+            );
+            assert_eq!(
+                store.find_job_status_value("job-1").unwrap().as_deref(),
+                Some(status)
+            );
+            assert_eq!(
+                store
+                    .list_task_assignment_summaries_for_job("job-1")
+                    .unwrap()[0]
+                    .last_error,
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_deferred_artifact_preparation_holds_writer_guard_and_skips_duplicates() {
+        use fleet_application::delivery::CommitControllerInboxArtifactFinal;
+        let root = artifact_test_root("deferred-artifact-writer-guard");
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("controller.db");
+        let mut store = SqliteStore::open(&database).unwrap();
+        let namespace = inbox_fixture(&store);
+        store
+            .connection
+            .execute(
+                "UPDATE jobs SET runbook_document='fixture' WHERE id='job-1'",
+                [],
+            )
+            .unwrap();
+        let key = ReportKey::new(&namespace, "agent-1", "job-1", "task-1", "final-result").unwrap();
+        let encoded = b"owned-deferred-report".to_vec();
+        let report =
+            ControllerInboxReport::new(key.clone(), ReportClass::FinalResult, encoded.clone());
+        StageControllerInboxReport::execute(&mut store, "agent-1", &namespace, 1024, &report)
+            .unwrap();
+        let bytes = b"owned artifact".to_vec();
+        let checksum = test_artifact_checksum(&bytes);
+        let metadata = RenderedArtifactMetadata::new(
+            ArtifactId::new("deferred-artifact").unwrap(),
+            JobId::new("job-1").unwrap(),
+            AgentId::new("agent-1").unwrap(),
+            TaskId::new("task-1").unwrap(),
+            "/owned-only/config",
+            checksum.clone(),
+            bytes.len() as u64,
+            ArtifactRetentionClass::RenderedTemplate,
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        let effect = ControllerInboxFinalEffect::new(
+            key,
+            encoded,
+            AssignmentStatus::Succeeded,
+            UNIX_EPOCH,
+            None,
+            1,
+        )
+        .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
+            0, 0, false,
+        ));
+        let competing_writer = rusqlite::Connection::open(&database).unwrap();
+        competing_writer.busy_timeout(Duration::ZERO).unwrap();
+        let expected = vec![metadata.clone()];
+        let mut rejected_preparations = 0;
+        let failed = CommitControllerInboxArtifactFinal::execute(
+            &mut store,
+            &effect,
+            &expected,
+            &mut || {
+                rejected_preparations += 1;
+                let error = competing_writer
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                Err(StoreError::Domain(
+                    "injected owned preparation failure".to_owned(),
+                ))
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(rejected_preparations, 1);
+        assert_eq!(
+            store
+                .find_task_assignment_status("task-1")
+                .unwrap()
+                .as_deref(),
+            Some("queued")
+        );
+        assert_eq!(
+            LoadPendingFinalReports::execute(&store, 1).unwrap(),
+            vec![report]
+        );
+        let mut artifact_store = LocalArtifactStore::new(root.join("artifacts")).unwrap();
+        let outcome = CommitControllerInboxArtifactFinal::execute(
+            &mut store,
+            &effect,
+            &expected,
+            &mut || {
+                assert_eq!(
+                    competing_writer
+                        .execute_batch("BEGIN IMMEDIATE")
+                        .unwrap_err()
+                        .sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                let body = artifact_store.put(ArtifactStorePut {
+                    id: metadata.id.clone(),
+                    retention_class: metadata.retention_class,
+                    expected_checksum: checksum.clone(),
+                    bytes: bytes.clone(),
+                })?;
+                Ok(vec![ControllerPreparedArtifact::new(
+                    metadata.clone(),
+                    Some(body),
+                )])
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, InboxEffectOutcome::Committed(_)));
+        assert!(matches!(
+            CommitControllerInboxArtifactFinal::execute(
+                &mut store,
+                &effect,
+                &expected,
+                &mut || panic!("committed duplicate must not prepare artifacts")
+            )
+            .unwrap(),
+            InboxEffectOutcome::AlreadyCommitted(_)
+        ));
+        assert_eq!(
+            store
+                .list_rendered_artifact_metadata_for_job("job-1")
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            artifact_store
+                .get(&metadata.id, metadata.retention_class)
+                .unwrap(),
+            Some(bytes)
+        );
+        drop(competing_writer);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -21718,6 +22443,8 @@ mod tests {
             &drift_task_id,
             SystemTime::UNIX_EPOCH + Duration::from_secs(2),
             "capability unsupported",
+            None,
+            None,
         )
         .unwrap();
         let drift_job_id = fleet_domain::JobId::new("job-dispatch-drift-contract").unwrap();
@@ -21739,6 +22466,8 @@ mod tests {
             &drift_task_id,
             SystemTime::UNIX_EPOCH + Duration::from_secs(3),
             "second rejection is a no-op",
+            None,
+            None,
         )
         .unwrap();
         <S as DispatchAssignmentRepository>::release_assignment_dispatch_claim(
@@ -21767,6 +22496,7 @@ mod tests {
             store,
             &runbook_job_id,
             SystemTime::UNIX_EPOCH + Duration::from_secs(4),
+            None,
         )
         .unwrap();
         assert!(
@@ -23328,6 +24058,91 @@ mod tests {
     }
 
     #[test]
+    fn task_signing_profiles_survive_reopen_without_rewriting_legacy_rejection() {
+        for legacy in [false, true] {
+            let path = artifact_test_root("task-signing-profile.sqlite");
+            let store = SqliteStore::open(&path).unwrap();
+            store.save_agent(agent()).unwrap();
+            let mut job = fleet_domain::Job::new(
+                fleet_domain::JobId::new("job-1").unwrap(),
+                fleet_domain::TaskRisk::High,
+                fleet_domain::ApprovalRequirement::AdminConfirmation,
+                Duration::from_secs(30),
+            );
+            job.queue(true).unwrap();
+            let command =
+                CommandTask::new("echo", vec!["approved".into()], Duration::from_secs(30)).unwrap();
+            store.save_command_job_record(&job, &command).unwrap();
+            let mut envelope = task_envelope("nonce-signing", "task-signing");
+            envelope.payload_hash = if legacy {
+                "command:0:a1:echo:approved".into()
+            } else {
+                fleet_domain::task_signing_payload(&envelope, (&command).into()).unwrap()
+            };
+            store.save_task_assignment_record(&envelope).unwrap();
+            drop(store);
+            let store = SqliteStore::open(&path).unwrap();
+            let loaded = store
+                .list_pending_command_assignments_for_agent("a1")
+                .unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].envelope, envelope);
+            let expected = fleet_domain::task_signing_payload(
+                &loaded[0].envelope,
+                (&loaded[0].command).into(),
+            )
+            .unwrap();
+            assert_eq!(expected == loaded[0].envelope.payload_hash, !legacy);
+            if legacy {
+                for (state, time) in [
+                    (AssignmentStatus::Dispatched, 1),
+                    (AssignmentStatus::Rejected, 2),
+                ] {
+                    store
+                        .update_task_assignment_status(
+                            "task-signing",
+                            state,
+                            UNIX_EPOCH + Duration::from_secs(time),
+                            Some("invalid_signature"),
+                        )
+                        .unwrap();
+                }
+                drop(store);
+                let store = SqliteStore::open(&path).unwrap();
+                assert_eq!(
+                    store
+                        .find_task_assignment_status("task-signing")
+                        .unwrap()
+                        .as_deref(),
+                    Some("rejected")
+                );
+                let original: (String, String, String, i64, i64) = store.connection.query_row(
+                    "SELECT nonce, payload_hash, signature, issued_at, expires_at FROM task_assignments WHERE id = ?1", ["task-signing"],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))).unwrap();
+                assert_eq!(
+                    original,
+                    (
+                        "nonce-signing".into(),
+                        envelope.payload_hash,
+                        "sig".into(),
+                        0,
+                        60
+                    )
+                );
+                assert_eq!(row_count(&store, "task_assignments"), 1);
+                assert_eq!(row_count(&store, "jobs"), 1);
+                assert!(
+                    store
+                        .list_pending_command_assignments_for_agent("a1")
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn pending_command_assignments_include_command_payload() {
         let store = SqliteStore::in_memory().unwrap();
         store.save_agent(agent()).unwrap();
@@ -24481,6 +25296,13 @@ mod tests {
         remediation.origin_drift_report_id = Some(origin_drift_report_id);
         remediation.policy_version = Some(1);
         store.save_remediation_request_record(&remediation).unwrap();
+        let execution_job = Job::new(
+            JobId::new("job-remediation").unwrap(),
+            fleet_domain::TaskRisk::Low,
+            fleet_domain::ApprovalRequirement::NotRequired,
+            Duration::from_secs(30),
+        );
+        store.save_job_record(&execution_job).unwrap();
         let verification_job = Job::new(
             JobId::new("job-verification-resolution").unwrap(),
             fleet_domain::TaskRisk::Low,
@@ -24488,11 +25310,30 @@ mod tests {
             Duration::from_secs(30),
         );
         store.save_job_record(&verification_job).unwrap();
+        for (job_id, task_id, nonce) in [
+            ("job-remediation", "task-remediation", "nonce-remediation"),
+            (
+                "job-verification-resolution",
+                "task-verification-resolution",
+                "nonce-verification-resolution",
+            ),
+        ] {
+            store
+                .save_task_assignment_record(&task_envelope_for_job(job_id, "a1", nonce, task_id))
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE task_assignments SET status = 'succeeded', completed_at = 10 WHERE id = ?1",
+                    params![task_id],
+                )
+                .unwrap();
+        }
         store
             .save_remediation_verification_job(
                 "remediation-resolution",
                 "job-verification-resolution",
-                SystemTime::UNIX_EPOCH,
+                SystemTime::UNIX_EPOCH + Duration::from_secs(10),
             )
             .unwrap();
         let evidence_report = DriftReport {
@@ -24514,13 +25355,13 @@ mod tests {
                     1,
                     DriftCheckPurpose::RemediationVerification,
                 ),
-                SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(10),
             )
             .unwrap();
         let evidence_report_id = store.latest_drift_report("a1").unwrap().unwrap().id;
         let resolved = AppRemediationRequestRecord {
             status: "resolved".to_owned(),
-            updated_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+            updated_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
             ..remediation.clone()
         };
         let audit = AuditEvent {
@@ -24529,7 +25370,7 @@ mod tests {
             actor: AuditActor::new("controller"),
             target: AuditTarget::new("a1"),
             value: AuditValue::Plain("remediation_id=remediation-resolution".to_owned()),
-            occurred_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+            occurred_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
         };
 
         let missing_evidence = store.resolve_remediation_verification_evidence_record(
@@ -24550,6 +25391,32 @@ mod tests {
             "succeeded_pending_verify"
         );
         assert_eq!(row_count(&store, "audit_events"), 0);
+
+        store
+            .connection
+            .execute(
+                "UPDATE remediation_verification_jobs SET created_at = 9 WHERE remediation_id = ?1",
+                params!["remediation-resolution"],
+            )
+            .unwrap();
+        let job_predates_execution = store.resolve_remediation_verification_evidence_record(
+            &resolved,
+            &origin_drift_report_id,
+            &evidence_report_id,
+            "job-verification-resolution",
+            "task-verification-resolution",
+            &audit,
+        );
+        assert!(matches!(job_predates_execution, Err(StoreError::NotFound)));
+        assert_eq!(row_count(&store, "audit_events"), 0);
+
+        store
+            .connection
+            .execute(
+                "UPDATE remediation_verification_jobs SET created_at = 10 WHERE remediation_id = ?1",
+                params!["remediation-resolution"],
+            )
+            .unwrap();
 
         store
             .resolve_remediation_verification_evidence_record(
@@ -24713,7 +25580,8 @@ mod tests {
                 .save_remediation_verification_job(
                     &origin.id,
                     &verification_job_id,
-                    SystemTime::UNIX_EPOCH,
+                    SystemTime::UNIX_EPOCH
+                        + Duration::from_secs(if suffix == "stale-evidence" { 5 } else { 10 }),
                 )
                 .unwrap();
             let evidence = DriftReport {
@@ -24776,7 +25644,7 @@ mod tests {
             "succeeded",
             DriftStatus::Compliant,
             DriftCheckPurpose::RemediationVerification,
-            30,
+            10,
         );
         seed(
             &store,
@@ -24812,6 +25680,14 @@ mod tests {
         );
         seed(
             &store,
+            "stale-observation",
+            "succeeded",
+            DriftStatus::Compliant,
+            DriftCheckPurpose::RemediationVerification,
+            5,
+        );
+        seed(
+            &store,
             "wrong-purpose",
             "succeeded",
             DriftStatus::Compliant,
@@ -24834,6 +25710,13 @@ mod tests {
             DriftCheckPurpose::RemediationVerification,
             30,
         );
+
+        let all_candidates = store
+            .list_pending_remediation_verification_resolution_records(100)
+            .unwrap();
+        assert!(all_candidates.iter().all(|candidate| {
+            candidate.verification_job_id != "job-verification-stale-observation"
+        }));
 
         let candidates = store
             .list_pending_remediation_verification_resolution_records(2)

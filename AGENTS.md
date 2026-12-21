@@ -552,13 +552,15 @@ manual Linux/root, real Postgres, registry publish와 external account 검증은
   optional dependency version을 함께 맞춘다.
 - 다섯 npm package의 name, repository, `AGPL-3.0-only` license와 version을 검증한다.
 - `.github/workflows/npm-release.yml`의 Trusted Publisher identity는 organization
-  `sponzey-lab`, repository `Fleet`, workflow `npm-release.yml`과 일치해야 한다.
+  `sponzey-dev`, repository `Fleet`, workflow `npm-release.yml`과 일치해야 한다.
+  태그를 푸시하기 전에 다섯 패키지의 실제 npm 게시자 설정을 대조한다.
 - publish job에만 `id-token: write`를 주고, 필요한 release upload 범위에만
   `contents: write`를 둔다.
 - 이미 publish된 tag를 이동하거나 재사용하지 않는다. 수정은 새 version commit과 새 tag로
   release한다.
-- 이 repository를 GitHub에 push/publish하기 전 remote가
-  `sponzey-lab/Fleet`인지, active `gh` account가 `Leonard-Sponzey`인지 확인한다.
+- Fleet의 GitHub 저장소는 `sponzey-dev/Fleet`이다. push/publish 전에 `origin`의
+  fetch·push URL과 GitHub CLI의 대상이 모두 이 저장소인지, 활성 계정에 해당 작업의
+  권한이 있는지 확인한다. 대상이 다르면 작업을 멈추고 다른 저장소로 우회하지 않는다.
 - commit, tag, push, publish, release 생성은 사용자가 명시적으로 요청했을 때만 수행한다.
   요청을 받으면 working tree, branch, remote, version gate와 registry 결과를 확인한다.
 

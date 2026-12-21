@@ -1,8 +1,99 @@
-# Sponzey Fleet Current Release Notes
+# Sponzey Fleet v0.1.14
 
-This document captures the current post-MVP state and known limits.
+## Upgrade from v0.0.20
 
-## Unreleased personal administrator accounts
+Back up the Controller, finish pending work and upgrade the Controller and Agents together.
+Protocol v2 requires paired upgrades. Review uncertain results on the target before considering a new request.
+Use the [storage guide](storage.md) for restore procedures and the [protocol guide](protocol.md) for compatibility limits.
+
+## Safer job review in Web Admin
+
+Run and Runbooks now keep separate targets. Editing a label or changing the Agent clears confirmation.
+One pending approval decision blocks competing clicks. Switching accounts clears completed results
+and one-time values. Policies show the selected Agent and policy IDs, and changing remediation
+requests clears unrelated drafts. Narrow layouts keep navigation and long hashes readable.
+
+## Agent startup help
+
+`fleet agent start --once` stays connected after the first heartbeat and can execute
+pending signed tasks. It exits after the first session ends or the connection attempt
+fails. The current CLI rejects the former `fleet agent heartbeat --once` command.
+
+## Linux HTTPS service installation
+
+`fleet controller install-service` accepts the listener address, port, public URL
+and PEM certificate and key paths. Preview the generated unit with `--dry-run`.
+On Linux, the installed unit served HTTPS and the enrolled Agent reconnected
+after a Controller service restart. [Service installation](service-install.md)
+
+## Storage observation and first-execution protection
+
+- Controller and persistent Linux Agents observe their actual storage locations with bounded
+  workers. Filesystem capacity, managed-file usage/growth and logical journal quotas stay separate;
+  unavailable, partial and stale observations are explicit and integer diagnostics retain precision.
+- Fresh local checks guard new Job acceptance, first dispatch and the first host effect. Existing
+  running work, reports, retransmission, cancellation and verified receipt cleanup remain available.
+  Queued work keeps its approval, fixed targets, signed envelope and expiry. Rejected or terminal
+  work is not automatically rerun. Unsupported execution-recovery paths remain unchanged.
+- Existing Overview/Agent panels, the protected storage API and `fleet storage status` expose
+  readonly diagnostics. Current-session guard support is required for new execution independently
+  of identity authentication; old feature peers can still exchange retained reports and receipts.
+- Scoped actual Linux/HTTPS/two-Agent, real Chrome, source/asset comparisons and default local
+  release checks passed. Tests cover actual SQLite pager FULL separately from threshold-based
+  pressure; the host filesystem was not filled. See [RES-004](../.docs/domains/execution/features/RES-004-storage-pressure.md).
+- This adds no deletion, TTL, nonce compaction, space reservation or whole-fleet SLA. Whole P-07
+  release acceptance, hosted Actions, registry checks and publication are separate.
+
+## Ordinary template result recovery
+
+- Ordinary persistent template Runbooks now preflight bounded whole-result encoding/accounting,
+  stable artifact IDs and known non-final report capacity before durable admission/start and host
+  effects. Output/artifact/final bytes replay exactly after reconnect/reopen; interrupted work before
+  final commit reports outcome unknown and is never automatically rerun.
+- Controller canonical transaction guards precede deferred immutable artifact preparation. Exact
+  committed duplicates skip puts; eligible ordinary late G2/dispatched-cancel reports preserve
+  terminal/reason, publish no late artifact and commit a redacted audit/digest disposition before
+  the current-epoch signed receipt. Secret-bearing Runbooks remain body-free.
+- The existing `file_copy` capability is now truthfully reported by Agents; catalog preflight and
+  privilege checks are retained. Existing schemas, v2 fields, permissions and size limits remain.
+- Automated and actual Linux recovery checks are recorded in the scoped
+  [RES-003 contract](../.docs/domains/execution/features/RES-003-artifact-recovery.md). Actual catalog-to-Linux and catalog pre-inbox restart now pass with the corrected report.
+  Actual Admin inspection of normal and recovered artifacts, API/body digest comparison and owned
+  resource cleanup also passed. This evidence covers the tested recovery paths only.
+
+## Web Admin type quality
+
+- UI-002 now has real locked strict TypeScript checking for browser modules and Node tools,
+  independent API surface checks, cause-specific failure/recovery tests and a read-only
+  PR/reusable quality job required before publish. The static ES-module UI and existing APIs remain.
+- Scoped native-browser verification caught and fixed legacy-token loss on route changes.
+  Credential edits still retire prior effects immediately, and no browser storage is added.
+- Default local release checks, fresh official native/Linux builds, actual compiled Controller
+  asset digests and native Chrome1440/1024/768 checks passed. At UI-002 acceptance, hosted Actions, Linux binary runtime,
+  manual/registry checks and publishing were not run (RES-003 records its later Linux runtime separately); broader P-07 recovery/retention acceptance remains.
+
+## OpenBao KV v2 templates and task signing
+
+- Persistent `fleet agent start --openbao-config <absolute-path>` reads private configuration,
+  AppRole credentials and an explicit CA once. Per-task bounded HTTPS authentication/KV reads
+  require confirmed self-revocation before applying private atomic files. Previews and local
+  `fleet apply` make no provider requests. See the [configuration walkthrough](runbooks.md#configure-an-agent-for-openbao).
+- Secret-bearing Runbooks omit all artifact bodies and general primitive stdout/stderr. Safe
+  metadata uses durable admission/start intent, exact report replay and verified receipts;
+  Controller classification rejects even empty supplied bodies before staging or body storage.
+  Agent-local schema v5 adds bounded, non-secret cleanup-parent metadata and preserves v4 data.
+- Full-context task signatures bind Job/task/target/times/nonce and all execution inputs in
+  existing wire fields. Controller and Agents must be upgraded together. Old pending task
+  records remain intact but are rejected; there is no automatic re-signing or execution.
+- A stored public final can overtake lifecycle delivery. Late ACK/Started is dispositioned only
+  when its exact-owner final inbox marker already committed; terminal state and artifact effects
+  remain unchanged. A terminal row alone or a contradictory rejection grants no cleanup authority.
+- Scoped OpenBao 2.7.2/verified HTTPS/two-Linux-Agent acceptance covers approval/partial success,
+  failures, rotation, preview isolation, process death, receipt loss, actual overdue recovery and
+  value/credential containment. These tests do not establish production capacity. Additional providers and dynamic leases remain outside this secret-provider scope.
+  RES-003 covers ordinary artifact replay.
+
+## Personal administrator accounts
 
 - SQLite schema 28 and the feature-gated Postgres adapter add human accounts, credential records,
   a separate human epoch and atomic account/mode/audit transactions. Previous-schema history is
@@ -16,29 +107,30 @@ This document captures the current post-MVP state and known limits.
 - Controller data directories now require the running OS user and mode `0700`; runtime and local
   setup share an exclusive lease. Stop older binaries explicitly before upgrade. Personal/restored
   initialization retains the original signing identity; missing keys require backup recovery.
+- Restore preview warns that an older backup cannot recover job output the Controller stored after the
+  snapshot and the Agent removed after verifying a signed storage receipt.
 - Backup/dry-run inspect SQLite without source migration and validate the retained signing pair. New archives use 0600 files and never overwrite an existing output. Actual restore holds the local lease, invalidates all human credentials and rotates the independent Agent delivery epoch in private staging before atomic directory exchange. Installation and later durability/cleanup warnings are distinct. Fresh official-binary recovery/restore and safety-backup rollback rehearsal pass on the owned marked fixture; scoped two-user HTTPS/API/CLI/Linux-Agent acceptance has passed.
 - Application login now issues fixed eight-hour sessions; PAT minting requires current password proof and a current actor at commit. PATs expire after 30 days, metadata is bounded/self-scoped and excludes proof material, logout/revoke affect only the selected own credential, and retired lookup cleanup is bounded at128/purpose. Per-user/global physical-row quotas and SQLite/Postgres concurrency/audit rollback contracts pass. HTTP login/session/logout, setup and purpose-specific cookie/PAT authentication are now connected through a bounded Controller adapter; business commit guards and the personal Admin/CLI flows are connected.
 - Owner-only account collection/detail metadata reads now use bounded keyset pages and scoped opaque cursors; pending/disabled accounts remain visible to owner. Valid admin/operator/viewer callers are forbidden, and malformed rows fail without partial metadata. These reads do not clean or renew credentials. Owner create/change/reset now require same-request password proof and atomic current-owner/last-owner/audit checks; target credentials are revoked and one-time grants returned only once. Audit rollback, cancelled/revoked late proofs and scoped HTTPS self-reset are tested. Own password replacement/PAT issuance now pass actual HTTP for all four roles, per-user token quota/expired lookup reclamation and private audit rollback; the authenticated credential alone determines the subject. Own PAT metadata/selected revocation are also connected: strict scoped paging, proof-free projection, foreign-row isolation, no GET cleanup/renewal, uniform404 including retained revoked rows, self-caller revocation and audit rollback pass actual HTTP. Name/role changes preserve immutable audit actors.
 - Scoped two-user HTTPS browser/API/CLI acceptance, Linux execution during credential revocation,
-  local recovery/restore and bounded login-load safety pass. OIDC, project isolation, a real
-  SecretProvider, full capacity/SLA and release publication remain separate.
+  local recovery/restore and bounded login-load safety pass. OIDC, project isolation and production capacity guarantees remain outside this scope.
 - Recurring heartbeats now update stored receipt time without clearing degraded health or producing
   unexpected-message audit noise. Idle dispatch checks use FieldDebug; Product logs retain actual
   dispatch/failure effects. CLI demo reads wait for committed output with a bounded deadline and never
   resubmit the Job.
 
-## Unreleased execution-reliability work
+## Execution-reliability work
 
 - Darwin/Linux command runners now drain bounded output while checking cancel/timeout. Output callback
   failure cleans up the newly owned process group; inherited pipes cannot force an unbounded reader join.
   The leader stays unreaped until group cleanup to avoid recycled-PID signalling. Already-completed
   host effects and daemons that escape the group are not rolled back.
-- Agent-local journal schema v4 persists exact reports, including DriftEvidence, and single-active
+- The reporting foundation introduced Agent-local journal schema v4 (now v5 above), preserving exact reports, including DriftEvidence, and single-active
   execution admission/start intent, reserves final-result capacity, and atomically commits final
   reports with execution completion. Schema v4 migrates v3 while preserving report bytes; earlier
   additive migrations preserve pending rows, with unsafe active v2 StartIntent upgrades rejected.
   A bounded single-owner worker keeps blocking journal I/O off the session path. Persistent Command
-  and no-artifact Runbook execution admission/restart recovery, TaskAck/TaskStarted/TaskRejected,
+  and ordinary Runbook execution admission/restart recovery, TaskAck/TaskStarted/TaskRejected,
   output/final replay, and signed-receipt cleanup are connected. Persistent DriftCheck evidence and
   its terminal TaskResult are separate journaled/replayed reports with separate receipts; an evidence
   receipt confirms evidence storage, not task completion.
@@ -58,7 +150,7 @@ This document captures the current post-MVP state and known limits.
 - Controller schema v25 persists and replays signed receipt bytes for an exact committed inbox
   key/digest across reopen; schema v26 adds the `drift_evidence` class while preserving inbox rows
   and receipt references. Stale epoch, signer change and pending/conflicting rows fail closed.
-  Persistent Command and no-artifact Runbook stdout/stderr now use the journal and receipt path. The strict final report
+  Persistent Command and ordinary Runbook stdout/stderr now use the journal and receipt path, with secret-bearing summaries kept separate. The strict final report
   includes counts of locally committed stdout/stderr chunks and a truncation flag; SQLite verifies
   exact `[0, count)` storage before final effects or receipt, and a truncated result cannot succeed.
   The Job audit keeps only counts and truncation, never output bytes. This proves delivery of the
@@ -67,8 +159,8 @@ This document captures the current post-MVP state and known limits.
   already-staged pending final reports before listener bind and every 30 seconds in batches bounded
   to 100 rows/8 MiB. It revalidates exact body and owner, commits effects before receipt persistence,
   and queues receipts through the active session's single writer. Output gaps, corrupt/unsupported
-  reports, and terminal assignments remain pending and fail closed. Artifact final reports and
-  output are not Agent-journaled, so a pre-inbox disconnect remains unrecoverable. A separate
+  reports and unsupported terminal assignments remain pending and fail closed. Ordinary artifact output/finals are now Agent-journaled and replayable before inbox staging;
+  other delivery profiles keep their stated limits. A separate
   bounded scan retries receipt persistence for already-committed finals using only key/digest and
   never repeats effects. The Controller performs bounded
   SQLite G2 recovery before listener bind and every 30 seconds, atomically marking overdue active
@@ -111,23 +203,22 @@ This document captures the current post-MVP state and known limits.
   `succeeded_pending_verify` state is recovered into one verification Job after reopen.
   DriftEvidence effects and eligible proposal/audits also commit with the inbox marker atomically.
   Artifact-bearing Runbook final effects are now connected to the live v2 handler and bounded
-  SQLite pending-inbox recovery. Agent-side artifact report replay, Postgres report recovery,
-  remediation final-result follow-up, and file/DB orphan cleanup remain pending.
+  SQLite pending-inbox recovery. Agent-side ordinary artifact replay is connected separately by RES-003. Supported remediation finals feed the verification workflow on SQLite.
+  Postgres report recovery and file/DB orphan cleanup remain pending.
 - Local artifact body `put` now preserves the first object for an ID/class across retries, rejects
   changed/corrupt prior bodies, and publishes a synced owner-only temporary file without clobbering
   an existing object. DB/file recovery and leftover temporary cleanup remain pending.
-- Direct one-shot TaskAck/TaskRejected/TaskStarted/TaskResult transitions reject an authenticated
+- Controller control-message TaskAck/TaskRejected/TaskStarted/TaskResult transitions reject an authenticated
   Agent or Job that does not own the Assignment and record a Security audit. Persistent TaskAck,
-  TaskStarted, and pre-execution TaskRejected use the v2 owner-bound journal/report-receipt path;
-  artifact-bearing Runbook finals use a strict v2 Controller effect/receipt but are not durable in
-  the Agent journal; direct one-shot delivery is still separate.
+  TaskStarted, and pre-execution TaskRejected use the v2 owner-bound journal/report-receipt path.
+  ordinary artifact-bearing Runbook finals use strict v2 effects/receipts and exact Agent journal replay.
 - A matching persistent TaskAck/TaskStarted/TaskRejected received after SQLite G2 marks its owner
   `failed/execution_outcome_unknown` now gets one terminal-preserving audit/inbox disposition and
   an exact signed `stored` receipt, allowing ordered Agent replay to continue without implying success.
 - A matching no-artifact persistent DriftCheck final received after SQLite G2 marks its Assignment
   `failed/execution_outcome_unknown` gets the same terminal-preserving durable disposition; exact retry
   replays its signed receipt without repeating the effect or audit.
-- Workspace tests pass locally; these changes are not a published release or a real Linux reboot gate.
+- The local workspace suite and the manual Linux reboot checks have separate evidence.
 
 ## Included
 
@@ -169,11 +260,11 @@ This document captures the current post-MVP state and known limits.
 Numbered Phase labels in this section belong to the historical roadmap, not the
 active execution plan. Use the [capability map](../.docs/product/capabilities.md)
 and [overall plan](../.docs/plans/plan.md) for current priorities and support boundaries.
-This release note is not evidence that uncommitted checkout changes were published.
+The release tag identifies the exact published source.
 
 - Controller HTTP/WebSocket serving uses Axum.
 - HTTPS is supported through built-in TLS or reverse proxy deployment. HTTP remains allowed for tests only and emits warnings.
-- CLI login/profile storage exists at `.fleet/cli-profile.json` with owner-only permission checks. OIDC/SSO, API token lifecycle, project/team RBAC, and full multi-admin sessions are Phase 6 work.
+- CLI login/profile storage exists at `.fleet/cli-profile.json` with owner-only permission checks. Personal accounts and tokens are supported. OIDC/SSO and project/team RBAC remain future work.
 - Agent command execution streams output chunks before process completion; Web Admin UI uses polling/storage.
 - Web Admin UI covers agent inventory, command job creation, output, facts, metrics, drift, jobs, and audit.
 - No Ansible compatibility layer exists. The documented subset import/report path is Phase 13 work and must not execute during import.
@@ -188,10 +279,10 @@ This release note is not evidence that uncommitted checkout changes were publish
   In-process signer hot reload/self-restart is not the current path.
 - Capability reporting, persistence, and basic dispatch rejection gate exist with a 24-hour stale snapshot guard. Platform-specific privilege/package/service probing and manual platform smoke are Phase 12 and Phase 15 work.
 - Replay nonce protection is local and file-backed on each agent. Cross-controller/global replay correlation is not implemented; HA-safe coordination belongs to Phase 10.
-- Approval request lifecycle and Web Admin approval queue exist. Product-grade multi-admin identity, sessions, and external auth are Phase 6 work.
+- Approval request lifecycle and Web Admin approval queue exist. Local accounts have individual sessions. External authentication remains future work.
 - Assignment ack/start/reject protocol states are implemented; job cancel and command timeout now produce separate `canceled` and `expired` terminal states. Multi-agent fanout aggregation, capability-aware dispatch, queued-only dispatch claim, and send-failure release exist. Release does not requeue terminal assignments. Phase 15 must add long-running recovery smoke for reconnect, retry, timeout, and output replay cases before scale readiness is accepted.
 - Scheduled drift entries are stored, queried, and consumed by a controller worker that creates signed due drift-check jobs. The worker is single-controller safe only; multi-controller lease/leader election is Phase 10 work.
-- Policy-based remediation request domain/application proposal state machine, SQLite metadata persistence, persisted approval request creation, approved signed runbook job creation, task-event lifecycle reconciliation, Controller API surface, and thin CLI/Web Admin surface exist. A Controller-verified, signed, drifted policy check creates one idempotent `Proposed` request with its origin report and redacted audits in the same persistence transaction; compliant and unverified reports remain observations. A successful remediation result creates one correlated signed verification drift Job, assignment, and audit atomically, then attempts dispatch after commit; a disconnected agent remains queued. Before listener readiness, a single bounded startup scan reconciles correlation-free pending verification rows through the same create boundary; unverifiable legacy rows are audit-skipped without dispatch. A successful verification result and fresh compliant persisted evidence after remediation execution atomically resolve the remediation and only its origin drift, regardless of report/result delivery order; stale, drifted, unknown, failed, or mismatched evidence remains pending. The legacy manual running/result/verify API and CLI commands remain only as deprecated `409` compatibility endpoints; Web Admin displays persisted lifecycle state and provides no manual transition control. Execution is still approval-gated: there is no approval-bypassing auto-remediation worker. Phase 3 now has typed database backend settings, startup-only Postgres URL/SSL mode/connect timeout/pool parsing, a blocking Postgres client pool boundary, a minimum native TLS adapter for `sslmode=prefer/require`, a shared SQLite repository contract harness, a feature-gated Postgres migration skeleton with ignored integration gate, repository slices through RemediationRequest, `ControllerStore`/`ControllerStoreRef` boundaries, feature-gated Controller Postgres open/migration wiring, direct server runtime adapter dispatch, typed job+assignment transaction boundary, and queued-only dispatch claim/release contract. Custom CA/client certificate rotation, scheduled drift/retention lease, and HA claim semantics remain.
+- Policy-based remediation request domain/application proposal state machine, SQLite metadata persistence, persisted approval request creation, approved signed runbook job creation, task-event lifecycle reconciliation, Controller API surface, and thin CLI/Web Admin surface exist. A Controller-verified, signed, drifted policy check creates one idempotent `Proposed` request with its origin report and redacted audits in the same persistence transaction; compliant and unverified reports remain observations. A successful remediation result creates one correlated signed verification drift Job, assignment, and audit atomically, then attempts dispatch after commit; a disconnected agent remains queued. Before listener readiness, a single bounded startup scan reconciles correlation-free pending verification rows through the same create boundary; unverifiable legacy rows are audit-skipped without dispatch. A successful verification result and fresh compliant persisted evidence after remediation execution atomically resolve the remediation and only its origin drift, regardless of report/result delivery order; stale, drifted, unknown, failed, or mismatched evidence remains pending. The legacy manual running/result/verify API and CLI commands remain only as deprecated `409` compatibility endpoints; Web Admin displays persisted lifecycle state and provides no manual transition control. Execution is still approval-gated: there is no approval-bypassing auto-remediation worker. Phase 3 now has typed database backend settings, startup-only Postgres URL/SSL mode/connect timeout/pool parsing, a blocking Postgres client pool boundary, a minimum native TLS adapter for `sslmode=prefer/require`, a shared SQLite repository contract harness, a feature-gated Postgres migration skeleton with ignored integration gate, repository slices through RemediationRequest, `ControllerStore`/`ControllerStoreRef` boundaries, feature-gated Controller Postgres open/migration wiring, direct server runtime adapter dispatch, typed job+assignment transaction boundary, and queued-only dispatch claim/release contract. Controller startup requires SQLite while Postgres lacks assignment and report recovery. Custom CA/client certificate rotation, scheduled drift/retention lease, and HA claim semantics remain.
 - Audit events are append-only at the controller API/application boundary and are excluded from normal retention cleanup. The SQLite MVP store is not a tamper-proof WORM audit store; tamper-evident hash chain, signed export manifest, and compliance report are Phase 11 work.
 - Slack/Teams notification and Prometheus/OpenTelemetry export are Phase 8 work. Public HTTPS Git runbook/policy catalog sync, validation, explicit activation, protected API/CLI, and Admin metadata exploration are available. The current checkout also adds strict catalog-reference Job creation and immutable provenance in protected Job detail; Admin review and reference-only submission now connect to the shared approval/result view with immutable provenance. Scoped Node and synthetic native-browser checks cover this UI; the public Git-to-result journey now has scoped two-Agent Linux/native-browser acceptance, including fixed targets, approval gates and revision-invariant Job provenance. Private Git credentials and project scope remain separate work.
 - Plugin/external adapter execution is not available. Signed manifest, disabled-by-default policy, and approval/capability/audit boundaries are Phase 14 work.

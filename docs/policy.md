@@ -210,15 +210,22 @@ Remediation은 자동 실행하지 않는다.
   추가하지 않는다.
 - Job result가 성공하면 remediation request는 `succeeded_pending_verify`까지만
   전이한다. 성공 result만으로 `resolved`를 기록하지 않는다.
-- Verification evidence가 remediation의 agent, policy, job과 exact match될 때만
-  remediation request를 `resolved`로 전이하고 latest drift report에
-  `resolution_job_id`를 기록할 수 있다.
-- Drift resolved correlation의 Controller API 연결, CLI/Web Admin remediation
-  queue/detail/result 화면은 후속 task 범위다.
+- Successful verification assignment의 persisted evidence가 remediation의 Agent,
+  policy, verification Job/Task와 exact match될 때만 remediation request를 `resolved`로
+  전이하고 원래 drift report에 `resolution_job_id`를 기록할 수 있다. Verification Job과 evidence의
+  persisted `checked_at`은 remediation execution completion보다 빠르면 안 된다. v2 evidence body에는
+  Agent timestamp가 없고 Controller가 수신 시각을 기록한다. 저장 timestamp는 초 단위이므로 동초 equality는
+  허용하며, 순서는 successful assignment와 persisted verification Job 생성 시각으로도 확인한다.
+- Controller/CLI/Web Admin에는 persisted remediation 조회와 검증 correlation 기반이 있다.
+  SQLite Controller는 지원되는 persistent v2 종료 보고를 저장한 뒤 검증 작업을 연결한다.
 - Approval 없이 runbook을 자동 실행하지 않는다.
-- Remediation job 결과가 성공하면 latest drift report를 resolved 상태로 연결할 수 있다.
+- 수정 성공만으로 resolved를 기록하지 않으며, 성공한 새 검증 Job/Task에 정확히 연결된 compliant evidence가 있을 때 원래 drift만 해결한다.
 
 이 정책은 root 권한 실행, 운영 변경, audit 요구사항 때문에 의도적으로 보수적이다.
+
+[RES-003 A-2](../.docs/domains/execution/features/RES-003-remediation-verification.md)는
+단일 SQLite Controller와 Linux Agent에서 종료 보고 저장, 검증 작업 한 건 생성, 원래 위반 해결을 확인했다.
+전송 후 취소되거나 실행 결과가 불명확한 작업의 적격 지연 보고는 기존 종료 상태와 산출물을 보존하고 새 검증 작업을 만들지 않는다.
 
 ## API Summary
 

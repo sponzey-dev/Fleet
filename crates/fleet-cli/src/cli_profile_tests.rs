@@ -142,30 +142,69 @@ fn protected_token_request_does_not_follow_redirects() {
     let worker = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut count = 0;
+        let mut sockets: Vec<(TcpStream, Vec<u8>)> = Vec::new();
         while Instant::now() < deadline && count < 2 {
             match listener.accept() {
-                Ok((mut socket, _)) => {
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut bytes = [0; 4096];
-                    let received = socket.read(&mut bytes).unwrap();
-                    assert!(received > 0);
-                    count += 1;
-                    let response = if count == 1 {
-                        format!(
-                            "HTTP/1.1 302 Found\r\nLocation: http://{address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into()
-                    };
-                    socket.write_all(response.as_bytes()).unwrap();
+                Ok((socket, _)) => {
+                    assert!(sockets.len() < 8, "owned loopback socket budget exceeded");
+                    socket.set_nonblocking(true).unwrap();
+                    sockets.push((socket, Vec::new()));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => panic!("owned loopback listener failed"),
             }
+            // Count complete HTTP requests, not idle TCP connections. Accepted
+            // sockets stay within the same fixed time/count/header budget.
+            for index in (0..sockets.len()).rev() {
+                let (socket, request) = &mut sockets[index];
+                let mut bytes = [0; 4096];
+                match socket.read(&mut bytes) {
+                    Ok(0) => {
+                        sockets.swap_remove(index);
+                        continue;
+                    }
+                    Ok(received) => {
+                        assert!(
+                            request.len() + received <= 4096,
+                            "owned request header budget exceeded"
+                        );
+                        request.extend_from_slice(&bytes[..received]);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => panic!("owned loopback request failed"),
+                }
+                if !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    continue;
+                }
+                let (mut socket, request) = sockets.swap_remove(index);
+                let expected = if count == 0 {
+                    b"GET /api/auth/session ".as_slice()
+                } else {
+                    b"GET /redirected ".as_slice()
+                };
+                assert!(request.starts_with(expected));
+                count += 1;
+                let response = if count == 1 {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into()
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
         }
         count
     });

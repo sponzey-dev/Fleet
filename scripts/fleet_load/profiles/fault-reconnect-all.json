@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "name": "fault-reconnect-all",
+  "topology": {
+    "hosts": 1,
+    "agent_kind": "real",
+    "build": "release",
+    "transport": "https",
+    "store": "sqlite",
+    "placement": "same-linux-vm"
+  },
+  "workload": {
+    "agents": 16,
+    "jobs": 12,
+    "fanout": 4,
+    "active_per_agent": 1,
+    "output_bytes": 65536,
+    "command_duration_ms": 2000,
+    "telemetry_seconds": 30,
+    "api_readers": 1,
+    "api_reads": 24,
+    "warmup_jobs": 4
+  },
+  "measurement": {
+    "repeats": 1,
+    "poll_ms": 100,
+    "sample_ms": 250,
+    "seed": 4242,
+    "initial_data": "clean",
+    "fault": "reconnect-all",
+    "log_profile": "field-debug",
+    "fault_seconds": 6,
+    "recovery_observation_seconds": 390
+  },
+  "limits": {
+    "wall_seconds": 900,
+    "request_seconds": 10,
+    "task_seconds": 30,
+    "drain_seconds": 60,
+    "cleanup_seconds": 15,
+    "rss_bytes": 1610612736,
+    "fixture_bytes": 1073741824,
+    "min_disk_free_bytes": 8589934592,
+    "max_processes": 48,
+    "cpu_percent": 150,
+    "cpu_over_limit_samples": 20
+  }
+}

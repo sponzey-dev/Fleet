@@ -1,5 +1,13 @@
 # Security Model
 
+Controller file persistence uses a corrected bundled SQLite engine (3.51.3+) with
+WAL and explicit FULL commits. Report staging/effects/receipts retain their existing
+durable transaction and authorization boundaries; the Agent journal remains
+DELETE/FULL/exclusive. Unix planned shutdown closes the Controller through its
+existing lifecycle. Dirty snapshot rejection is retained; details and recovery
+procedure are in [storage](storage.md). This does not establish power-loss tolerance
+of the host hardware or network-filesystem/HA support.
+
 This document records the current security boundary for Sponzey Fleet. It is
 implementation-facing documentation: code changes that affect authentication,
 authorization, task dispatch, secrets, or audit should update this file.
@@ -9,11 +17,35 @@ Project priorities and stable feature IDs are in the
 Remaining numbered Phase references are historical labels, not the active `.tasks/` phases;
 the [documentation map](../.docs/README.md) records their correspondence.
 
+## Ordinary template report boundary
+
+[D-019 / RES-003](../.docs/domains/execution/features/RES-003-artifact-recovery.md) connects ordinary
+non-secret template artifacts to Agent-local exact report journaling within existing limits.
+Whole-Runbook bounded final preparation and a known non-final count/byte floor precede durable
+admission/start and host effects. Journal commit precedes transport; replay preserves artifact/report
+identity and bytes without rerendering or reexecution. A crash before final commit reports unknown,
+not success. Logical quota is not physical disk reservation and unknown runtime output can still fail.
+
+The canonical whole Runbook determines secret classification. Any `SecretRef`, even unused, keeps
+existing body-free reporting and rejects any optional body, including Some(empty), before staging/put.
+Ordinary-profile selection does not detect credentials manually embedded in plain template inputs.
+The owner-only journal is not encrypted at rest; raw bodies/outputs never become operational logs.
+
+Controller canonical owner/profile/output/terminal checks run inside the transaction before deferred
+local artifact preparation. Eligible ordinary late G2/dispatched-cancel finals only commit a redacted
+audit/digest disposition and clear inbox body bytes; no late artifact is published and the original
+terminal state/reason remain. Signed current-epoch storage receipt follows commit. Invalid/other
+terminal reports outside the eligible dispatched remediation cancellation/G2 cases remain fail-closed. There is no provider fallback, new authorization,
+automatic rerun/undo, retention policy or recovery of already ACK-deleted reports from an older backup.
+
 ## Current Scope
 
 Sponzey Fleet supports single-organization local administrator accounts with the existing
 owner/admin/operator/viewer business permissions. Bootstrap-token access is a separate legacy
 mode that ends atomically at first-owner activation. Individual identity is IAM-001; project isolation is IAM-002.
+In the legacy Web Admin, route changes retain the current memory-only credential and
+selected Job. Editing, replacing or clearing that credential retires old effects and
+clears protected selection and collection views immediately; it does not cancel server-side jobs or persist a token.
 The selected first path is local username/password for one organization (D-012/D-013).
 Its scoped personal login/session lifecycle is implemented and exercised over HTTPS; the contract is
 [IAM-001](../.docs/domains/identity/features/IAM-001-auth-contract.md). OIDC is outside this scope.
@@ -97,6 +129,20 @@ error. Direct and catalog submissions never automatically retry. Uncertain direc
 only their Job ID and require an explicit stored-Job read before another submission; catalog intent
 cannot be replayed by a later authentication generation. This effect boundary is connected to the
 existing static Admin, including personal login, owner/self account forms and per-role Settings tabs. Scoped two-user HTTPS/Agent acceptance has passed.
+
+Static Admin composition validates the consumed metadata and HTML element kinds before use.
+Malformed direct-submission metadata preserves an uncertain Job ID and cannot enable automatic
+POST replay. Account metadata updates cannot hide a failed Controller read. Agent detail reads
+publish only while their query, selected Agent and authentication generation remain current;
+selection changes discard late views without claiming transport cancellation. Focused Node/jsdom
+cases cover these guards, including non-element events and absent optional observation markup.
+These checks do not replace the final compiled-asset and native-browser acceptance.
+
+Catalog review, submission and reconciliation recheck their owner immediately after publishing a
+view update: a synchronous rendering callback can retire that owner before a request exists to abort.
+The retired review starts no read or POST under the next identity; its stable uncertain Job ID remains
+available for explicit reconciliation. Dedicated synchronous identity-change regressions cover this
+UI boundary; they are separate from the earlier scoped HTTPS/Agent acceptance.
 
 Own PAT metadata/revocation HTTP now consumes the bounded query and canonical revoke use cases.
 Queries are scoped by subject/purpose before row decoding and validate the whole lookahead. A
@@ -208,12 +254,30 @@ Execution journal admission requires prior durable nonce consumption and verifie
 Only a fresh admission and a committed start intent grant the live owner permission to begin host
 effects. After process restart, admission/start-intent records describe interruption, not an execution
 retry. Final-report persistence and execution completion share one transaction. Persistent WebSocket
-Command and no-artifact Runbook paths use this order: signature/target/expiry and nonce checks precede
+Command, no-artifact Runbook and secret-bearing metadata-only Runbook paths use this order: signature/target/expiry and nonce checks precede
 admission, start intent precedes host effects, and recovery after process restart or prior task-owner
 exit commits `failed` with `agent_interrupted_before_start` or `execution_outcome_unknown` without
 rerunning the task. A same-process reconnect while a task owner is still live skips recovery; an idle
-reconnect or next admitted task retries reconciliation. Artifact-producing Runbook, one-shot and Drift
+reconnect or next admitted task retries reconciliation. Public/body-bearing artifact Runbook and Drift
 execution paths remain outside this integration; it does not replace signature and nonce checks.
+
+Secret-bearing execution preserves earlier observed effects when a later primitive fails or is
+canceled, stops later steps, and reports safe typed failures. A published file with uncertain
+durability retains its installation metadata and failed status; raw adapter diagnostics and
+rendered bodies are not copied into that failure report. Public Runbook error behavior is retained.
+
+Secret-bearing Runbooks now preflight at most 512 KiB of final metadata, allocate stable artifact IDs,
+reserve the existing logical final quota, and commit StartIntent/Ack/Started before preparation.
+Their permitted summaries and body-free final use exact journal replay. Ordinary non-secret artifact-body replay is separate and never relaxes this classification.
+Controller late G2/dispatched-cancel metadata is accepted only for a canonical secret-bearing Runbook, no secret body, exact owner/output/inbox digest and one transaction preserving terminal/artifact state, including eligible dispatched remediation cases. Persistent OpenBao preparation is connected; bounded startup cleanup is connected; scoped OpenBao 2.7.2/two-Linux-Agent acceptance passes in this version.
+All task kinds bind the Job/task/Agent identity, issued/expiry times, nonce, kind and complete
+execution inputs using `fleet-task-context-v1:`. Both Agent receivers compare the received
+inputs with that signed preimage before admission or effects. Legacy profiles and context/input
+mutations are rejected; a valid Ed25519 signature over an unrelated preimage is insufficient.
+Existing pending records are retained and rejected without automatic re-signing or execution.
+See [the canonical signing contract](protocol.md#full-context-signing-profile) and D-016.
+Owned HTTPS/two-Linux-Agent approval, private-file, fault/rotation, process-death, receipt/G2 and containment acceptance passes; this is not whole-product release readiness.
+
 
 Agent journal schema v3 adds committed per-stream counts and schema v4 adds the `drift_evidence`
 class while preserving the v3 reports. Upgrading a v2 journal with an active
@@ -267,7 +331,7 @@ do not authenticate the socket or verify Ed25519. The authenticated Controller s
 SQLite `lifecycle` TaskAck/TaskStarted/TaskRejected, `drift_evidence`, `output`, and supported
 Command/Runbook/DriftCheck `final-result` reports, including artifact-bearing Runbook finals. The persistent
 CLI Agent produces journal-backed reports for TaskAck/TaskStarted/TaskRejected, DriftCheck evidence,
-Command/no-artifact Runbook stdout/stderr, and no-artifact final results including DriftCheck terminal results with a strict required output summary. Artifact-bearing Runbook output/final bytes are ephemeral and not journaled. The Agent consumes receipts
+Command/ordinary Runbook stdout/stderr and finals, including plain template artifact bytes, plus DriftCheck terminal results with a strict required output summary. Secret-bearing Runbooks retain only permitted summaries/body-free metadata. The Agent consumes receipts
 only after session identity, exact report, namespace, epoch and
 pinned/rotated signing-trust checks. The protocol module is a **shape and preimage contract only**.
 The separate Agent library verifier returns a cleanup candidate only for `stored`; the CLI then
@@ -289,11 +353,10 @@ that candidate with its active identity before persistence, then verifies the st
 signature again before returning them. Pending, stale-epoch and digest mismatch do not produce an ACK.
 The authenticated SQLite TaskAck/TaskStarted/TaskRejected, DriftEvidence, output, and supported final-result
 handlers persist then queue this receipt through the session's bounded single-writer path. For
-persistent TaskAck/TaskStarted/TaskRejected, Command/no-artifact Runbook output, no-artifact Command/Runbook/DriftCheck final results,
-and DriftCheck evidence, the Agent verifies the receipt against current/rotation-grace
-trust and removes only the matching journal row. Direct one-shot and artifact-producing Runbook
-report producers and their output chunks remain outside that durable journal path; a receipt for an
-ephemeral artifact report is not Agent-side replay or cleanup authority.
+persistent TaskAck/TaskStarted/TaskRejected, Command/ordinary Runbook output/finals (including plain
+template artifacts), DriftCheck evidence and terminal results, the Agent verifies current/rotation-grace
+trust and removes only the matching journal row. Final ACK does not delete unACKed output.
+A socket write alone never authorizes journal cleanup.
 Controller schema v23 stores a random delivery namespace separate from signing/TLS keys and a
 store epoch that is explicitly rotated during actual backup restore. The Agent journal binds to
 namespace plus Agent ID and receipt verification uses the current authenticated epoch. A still-pending
@@ -324,11 +387,11 @@ audit, eligible remediation proposal and audit, and inbox marker before issuing 
 The evidence receipt confirms stored evidence/effects only and never sets TaskResult success or
 completes the Job. The live final-result handler supports Command, Runbook, and DriftCheck reports
 without remediation follow-up, including artifact-bearing Runbook finals. For a Runbook artifact
-body, the Controller validates size/checksum, performs an idempotent immutable file put, and then
-commits metadata and final effects atomically in SQLite. A failed DB effect leaves the exact report
-pending, but no worker reapplies it automatically; the Agent does not journal the artifact report/body
-for replay. No-artifact Command/Runbook finals and DriftCheck terminal results are journaled/replayed
-by the Agent through that path.
+body, size/checksum validation precedes staging and canonical transaction guards precede deferred
+bounded immutable put. Metadata and final effects commit atomically in SQLite. A failed DB effect
+leaves exact bytes pending for Agent replay and bounded Controller recovery. Exact committed
+duplicates and eligible terminal-preserving dispositions do not invoke another body put. Filesystem
+publication can still precede a failed DB commit, leaving an unreferenced file; this is not orphan GC.
 The local artifact store now treats an object ID/class as immutable: an identical retry succeeds,
 while different or corrupted existing bytes are not overwritten. New bodies are synced in an
 owner-only temporary file before no-clobber publication; this does not make the filesystem and
@@ -339,9 +402,8 @@ transaction. A mismatch leaves the Assignment unchanged and records a
 `task_assignment_owner_mismatch` Security audit. Persistent TaskRejected is a strict v2 lifecycle
 report: only an owned `dispatched` Assignment can become `rejected`; its reason code and redacted
 reason commit with the Job aggregate, audit, and inbox marker before the signed receipt is issued.
-The direct one-shot path remains on the separate ephemeral TaskResult message. Artifact-producing
-persistent Runbook finals now use a strict v2 `FinalResult` message but remain ephemeral on the
-Agent. Persistent DriftCheck evidence and terminal results use separate durable reports:
+Ordinary artifact-producing
+persistent Runbook finals use the strict v2 `FinalResult` with Agent journal/replay. Persistent DriftCheck evidence and terminal results use separate durable reports:
 the evidence receipt does not change Job/Assignment status, while the final-result effect does.
 No-artifact Command/Runbook final results use the same durable journal and receipt flow; a matching
 no-artifact DriftCheck final arriving after G2 preserves the existing terminal state.
@@ -353,9 +415,8 @@ artifact-bearing Runbook reports, commits effects before signing and persisting 
 it to the same session writer. DriftEvidence is also committed with its required evidence/proposal
 effects before receipt issuance. Other lifecycle reports, remediation final-result follow-up and
 Postgres remain unsupported in the live path. The Agent uses the receipt
-cleanup path for persistent TaskAck/TaskStarted/TaskRejected, DriftEvidence, Command/no-artifact Runbook
-stdout/stderr, no-artifact Command/Runbook final results, and DriftCheck terminal results. Direct
-one-shot results and artifact-producing Runbook output/final report replay remain outside this path.
+cleanup path for persistent TaskAck/TaskStarted/TaskRejected, DriftEvidence, Command/ordinary Runbook
+output/finals including plain template artifacts, and DriftCheck terminal results. Drift execution restart recovery remains separate. Supported remediation results enter the verification workflow.
 
 ## Authentication Result
 
@@ -418,25 +479,30 @@ identifier and a fixed reason code—never policy source, task payload, output,
 or secret material. This is not a periodic retry worker or an HA claim.
 
 Resolution is also an application-owned transaction. The Controller joins the
-persisted successful verification assignment with the persisted correlated
-report, but freshness is measured against the remediation execution completion,
-not the verification TaskResult completion: agents may emit a report before the
-final result. The store rechecks the evidence id, agent, verification job/task,
-policy/version, `remediation_verification` purpose, and compliant status while
-committing the remediation status, only its origin drift resolution metadata,
-and the redacted `remediation_resolved_by_verification` Policy audit. Stale,
-unknown, drifted, failed, missing, or mismatched evidence is never promoted to
-resolved and never updates an unrelated latest drift report. Before the
+persisted successful execution and verification assignments with the report
+correlated to the verification Job/Task. The verification Job must be created no
+earlier than execution completion. These persisted timestamps have one-second
+precision, so equality is allowed for events in the same second; the Agent's
+`checked_at` value is not used to establish ordering. The store rechecks the
+evidence id, assignments, Agent, verification job/task, policy/version,
+`remediation_verification` purpose, and compliant status while committing the
+remediation status, only its origin drift resolution metadata, and the redacted
+`remediation_resolved_by_verification` Policy audit. Unknown, drifted, failed,
+missing, or mismatched evidence is never promoted to resolved and never updates
+an unrelated latest drift report. Before the
 listener binds, one bounded scan also feeds already-persisted successful
 final/evidence pairs through the same use case. Resolved rows are excluded on a
 repeat scan, preventing a duplicate resolution audit; this is not periodic or
 HA recovery.
 
-Legacy reports with no pair, reports from raw-policy drift jobs, and reports
-with missing, unknown, mismatched, or non-drift assignments remain visible as
-uncorrelated observations. A supplied but invalid pair records exactly one
-`websocket_drift_provenance_mismatch` Security audit. Audit values do not
-include the raw policy document, task signature, report body, or secrets.
+For authenticated v2 delivery, SQLite verifies the Agent's exact DriftCheck
+assignment. An owned raw-policy job produces an uncorrelated `agent-reported`
+observation with an exact stored receipt. Only verified policy provenance is
+eligible for remediation proposal or resolution. Legacy observation handling
+also supports uncorrelated observations. Invalid legacy correlation pairs and
+v2 drift provenance mismatches record a `websocket_drift_provenance_mismatch`
+Security audit. Audit values exclude policy documents, signatures, report bodies,
+and secrets.
 
 ## Roles
 
@@ -563,21 +629,48 @@ manager integration.
 - `fleet apply` is validation-only and does not resolve secret-backed
   templates. It must not read provider config, fixture files, or raw secret
   material.
+- Application-owned resolved values use zeroizing storage on drop and expose only an explicit
+  borrowed render accessor; independent copies and OS buffers are outside that guarantee.
 - Product Log, Field Debug Log, audit values, API responses, Web Admin state,
   and docs examples must contain secret references or redacted markers only.
-- Actual Agent Runbook entrypoints currently construct DisabledSecretProvider; helper/static tests
-  do not establish production provider injection. The next confirmed scope is
-  [SEC-002](../.docs/domains/security/features/SEC-002-openbao-kv-v2.md): OpenBao KV v2,
-  Agent-side AppRole authentication and preparation-scoped short-lived tokens. It is planned,
-  not implemented. Controller lookup/relay, dynamic secret leases and automatic file reapplication
-  are excluded. KV version changes and authentication-token lifetime have separate acceptance tests.
+- Persistent Agent startup supports `--openbao-config` and injects one immutable private bootstrap
+  into process-local task state. Reconnects do not read credential/configuration files again.
+  Each newly started secret-bearing task owns a fresh AppRole preparation and requires confirmed
+  token revocation before applying its plan. The provider is disabled by default.
+  Owned HTTPS acceptance exercises real private-file bytes/mode, duplicate refusal and no secret
+  in journal reports. Scoped two-Linux-Agent fanout and crash/rotation acceptance passes.
+  Controller lookup/relay, dynamic leases and automatic reapplication remain excluded.
 - The confirmed review policy (D-015) keeps dryRun/checkMode/apply free of provider requests.
+  Pure Domain preparation guards and the Application preparation/provider-control ports now have
+  focused tests for failure latching, fixed deadlines, cancellation, cleanup and revoke-before-ready.
+  Persistent runtime connects these guards to KV resolution and task preparation.
+  The Agent bootstrap factory now validates a fixed HTTPS origin and exact local reference mapping,
+  reads owned mode600 single-link credentials/configuration once, and rejects unsafe public-CA files
+  and non-certificate PEM material. It builds a CA-scoped HTTPS-only client with redirects and
+  environment proxies disabled and no credential default header. Owned credential buffers zeroize
+  on drop; this is not an OS-wide memory-erasure guarantee. No provider request or runtime flag
+  is connected by the factory alone.
+  The preparation-scoped AppRole/revoke transport now uses that immutable client, disables
+  automatic request retries, bounds body bytes including chunked responses, and fixes each
+  request deadline instead of renewing it while reading. A late issued-token response may be
+  captured only within the original request deadline for cleanup after cancellation; it cannot
+  restore execution authority. Scoped live HTTPS tests verify fresh service tokens, actual
+  revocation and independent SecretID/issued-token expiry, including denied-revoke failure.
+  KV v2 resolution now retains mapped string fields/version once per path and discards the
+  scoped cache during revocation. Unknown refs/path overflow fail before authentication;
+  missing/deleted/destroyed/invalid/oversize fields fail without an empty-value fallback.
+  A bounded borrowed Domain template writer leaves secret-buffer ownership with the caller.
+  The persistent Agent/Runbook/private-file/body-free report integration has scoped real HTTPS/Linux acceptance.
   Actual execution must confirm token revocation after reads and before host mutation; a failed or
-  uncertain revoke ends preparation without applying files. This is planned behavior, not current support.
+  uncertain revoke ends preparation without applying files. This behavior is connected and verified in the tested configuration.
   Dedicated private bootstrap credentials and required OpenBao HTTPS payloads are intentional boundaries;
   they must never be copied into Fleet reports, ordinary persistence or operational diagnostics.
-  The planned Controller rejects secret-bearing artifact bodies before inbox staging, and accepts
+  The Controller rejects secret-bearing artifact bodies before inbox staging, and accepts
   supported body-free late metadata only as a terminal-preserving disposition with a verified receipt.
+  A public artifact final may overtake journaled ACK/Started delivery. SQLite accepts those
+  late lifecycle observations only with an exact namespace/Agent/Job/Task committed final
+  inbox marker and an already dispatched terminal Assignment; state/effects stay unchanged.
+  This grants no execution/rejection authority, and terminal rows alone do not permit cleanup.
 
 ## API Boundary Rules
 
@@ -885,6 +978,61 @@ Audit/log policy:
 - No log level may record private key material, key file content, task payload
   body, or secret-like key paths.
 
+## New-work storage guard — partial
+
+Command, direct Runbook/DriftCheck, catalog Runbook creation and remediation approvals that create Jobs now obtain a fresh local DB/artifact capacity observation after HTTP auth preflight
+and before taking the Controller store lock. The canonical transaction rechecks current authority first,
+then the retained observation before effects and again before commit. Pressure, unknown capacity or an
+expired observation rejects the complete creation bundle; diagnostics expose only fixed reason codes.
+The check performs no filesystem or network I/O while the transaction is held. It grants no execution
+authority and reserves no bytes. Trusted/scheduled Drift creation also requires pure checks before effects/commit;
+its worker probes outside the store lock, preserves due schedules on refusal, and cancels/joins on shutdown.
+Verification creation from an already durable successful-remediation intent now uses a required guarded
+atomic port. Existing correlations bypass this new-work check; pressure defers the preserved intent.
+Report receipt delivery only emits a coalesced wakeup, with creation in a separately owned, joined worker.
+The periodic reader advances a process-local bounded cursor over invalid legacy rows without deleting them
+or repeating startup skip audit. A-2 verification covers supported live remediation finals on a single SQLite Controller with persistent Linux Agents.
+Initial dispatch integration now requires retained capacity and a precise clock before claim/send;
+post-claim capacity refusal or expiry releases the unsent claim. Ordinary approval remains a durable
+successful decision when delivery is deferred. The required Store claim port rechecks the exact canonical envelope, queued dispatchable Job/Assignment,
+Agent disable state and expiry in an immediate/row-locked transaction, with retained-capacity checks before
+effects/commit. Final refusal rolls back; existing owners and terminal rows do not re-enter admission.
+New task enqueue also rechecks guard support under the current SessionRegistry lock. Registration and
+replacement start Unknown; only a matching authenticated actor/header/current connection's metrics declaration
+`fleet_storage.profile=fleet_storage_v1` establishes support. Missing, invalid or unsupported declarations clear it.
+Old persisted metrics and replaced connections cannot authorize new delivery. A compatibility refusal defers
+queued work, or releases an unsent claim, without a terminal failure or new execution authority. A valid
+current declaration wakes a bounded dispatch page scoped to that Agent, avoiding unsupported-peer backlog starvation.
+Existing report/receipt/cancel/trust control transmission remains outside this compatibility guard.
+The new Controller storage read uses current AgentRead authorization before a bounded cache read, with no-store and no fresh filesystem/journal probe. Explicit HTTP and Agent metrics projections expose only fixed component/location roles, per-snapshot opaque volume aliases and exact decimal diagnostics, not raw device/object/path IDs. Usage quality/freshness and logical journal quota remain separate from local execution admission. Stored Agent diagnostics now have a strict Protocol shape/size/numeric decoder and explicit read-time HTTP projection. Missing/unsupported/invalid metadata is bounded unknown, raw diagnostics are excluded, and original records/history and reported restrictions remain preserved. This read projection is never current-session guard compatibility or local admission. Scoped Linux/browser, default local release and acceptance checks passed. Automatic deletion, new recovery support and whole P-07 release acceptance remain separate.
+The guarded persistent Agent now declares its profile in initial/periodic metrics and independently reads the Controller public identity implementation profile. Authentication fields and TLS shape remain strict; missing/malformed/duplicate/unsupported profile denies only new execution using LocalPolicy. Support resets on connect/disconnect and activates only after authenticated journal binding. Exact retained owners, report replay and signed receipt cleanup bypass this new-execution check. Metadata does not grant authority, reserve capacity or change challenge/task nonce/signature/receipt formats.
+Agent journal foundation now also has required guarded admission/start ports and bounded worker requests.
+SQLite rechecks retained pure evidence before new effects/commit; exact existing owners skip new admission,
+and duplicate start remains invalid. Physical probes do not run on that worker or inside its transaction.
+Pressure is classified separately from storage write failure. Existing report bytes, logical reserve,
+nonce/envelope binding and stored receipts retain their meaning; no schema/recovery expansion is added.
+The persistent Command adapter now obtains a fresh capacity-only observation outside journal locks,
+passes retained evidence through guarded admission/start, then rechecks sample age and original expiry
+immediately before process spawn after durable lifecycle-report waits. Refusal before admission uses the
+existing LocalPolicy rejection; refusal after its new admission commits a failed final without host execution.
+A failed or uncertain rejection/final write remains an error, never a successful stored result. Exact existing
+owners add no rejection or rerun; already-started process output/final/cancel stays outside the guard.
+Ordinary and secret Runbooks now use the same guarded admission/start while preserving known report floors.
+Secret preparation follows that initial check; after preparation/provider I/O the adapter obtains new local
+evidence and checks expiry before invoking the first host executor. Exact recorded secret owners do not
+repeat preparation, and failures retain the metadata-only/no-secret-body contract. Drift checks before
+its first probe and again after the Started report wait; this adds no Drift execution-journal recovery.
+Exact signed live redelivery now uses one body-free transient delivery digest and leaves its owner
+and reports unchanged. A conflicting current input emits `task_delivery_conflict` without adding a
+terminal rejection to the original task. The ended identity stays in that single slot until the next owner, covering the busy handoff; cancellation still targets only active work.
+Before a new worker can create a replay rejection, an exact retained execution is read on the existing
+exclusive journal owner. Matching envelope/nonce digests and full signed input are observation only,
+not fresh execution authority. A conflict is typed and emits the same body-free security action; a
+failed lookup never becomes a fabricated missing record. New tasks still require existing signature,
+target, expiry, input and durable nonce checks. Exact final receipt cleanup still releases the row/body;
+a reloaded nonce ledger prevents execution after cleanup without resurrecting the prior final.
+Actual Agent declaration/reciprocal Controller support and whole-scope acceptance remain in progress.
+
 ## Current Limits
 
 - There is no OIDC/SAML/SSO integration. IAM-001 owns the first confirmed identity/session
@@ -960,7 +1108,7 @@ Audit/log policy:
 | --- | --- | --- |
 | mTLS and agent certificate rotation | Phase 5 | Typed trust settings separate TLS server identity, agent identity, controller signing identity, and future agent client certificate trust. Explicit agent client CA bootstrap input is rejected until listener enforcement exists. Agent certificate lifecycle domain state machine, snapshot/restore boundary, application repository/use-case contract, SQLite/Postgres-shaped public metadata persistence foundation, public-only lifecycle update/ack protocol schema, controller ack observation/audit, internal controller update dispatch helper, admin protected status and issuance request API/CLI surfaces, and agent explicit rejection ack exist. Full mTLS listener enforcement, issue/renew/activate/revoke public controller surfaces, agent-side certificate application, revocation propagation, and runtime trust enforcement remain. |
 | Controller signing key rotation | Phase 5 | Domain state machine, dual-trust decision policy, SQLite/Postgres-shaped persistence contract, application operation/audit boundary, signing material validation boundary, filesystem staging/swap boundary, bootstrap runtime guard, explicit signer selection context, agent-side trust bundle verification, trust-bundle update/ack protocol and session foundation, agent trust sidecar restart survival, read-only status API/CLI, mutation API/CLI, restart-plan API/CLI, audited external restart-action API/CLI, admin-triggered trust-bundle rollout API/CLI, bounded retry coordinator API/CLI, already-current ack skip, staged rollout domain state machine/persistence/worker, and Web Admin staged rollout surface exist. In-process hot reload/self-restart is not a current product path; audited external restart-action is the supported path. |
-| Secret provider boundary | Phase 5 | Typed `SecretRef`, application `SecretProvider` trait, static fake provider, disabled provider, explicit runner resolver injection, typed startup `SecretProviderSettings`, controller bootstrap provider factory, agent runbook resolver handoff, and redaction tests exist; Vault/OpenBao adapter only after provider integration tests. |
+| Secret provider boundary | Phase 5 | Typed `SecretRef`, application `SecretProvider` trait, static fake provider, disabled provider, explicit runner resolver injection, typed startup `SecretProviderSettings`, controller bootstrap provider factory, agent runbook resolver handoff, and redaction tests exist; The scoped OpenBao KV v2 persistent-Agent path now has real HTTPS/Linux provider/fault/rotation/recovery/containment acceptance; other providers and universal Vault compatibility are not implied. |
 | OIDC/admin identity/project RBAC | Phase 6 | Authenticated context, project scope, permission matrix, audit actor contract. |
 | Public Git catalog / private credentials | Current plan / follow-up | Public HTTPS catalog transport is credential-free and bounded; private Git requires a separately approved SecretRef adapter, validation/activation audit, and no raw token in logs. |
 | Notification webhooks | Phase 8 | SecretRef webhook credentials and redacted summary payloads. |
@@ -970,3 +1118,28 @@ Audit/log policy:
 | Plugin/external adapter | Phase 14 | Disabled by default, signed manifest, approval/capability/audit required. |
 
 The scoped IAM acceptance uses a private, short-lived test CA. API/CLI/Agent validate it and the hostname explicitly; a human passed the browser warning for that local site only. No OS/browser trust store was changed. Actual login bursts return typed401/429 while a connected Linux Agent continues heartbeat and a harmless approved Job. Debug/shared-host observations are cost reports, not production capacity or a whole-Fleet SLA. Follow-up heartbeat handling uses Controller receipt time, rejects a different Agent ID and preserves degraded health; ordinary valid ticks do not create Security-audit noise.
+
+Secret-bearing Runbooks suppress general primitive stdout/stderr before report construction;
+this includes public commands/probes in the same Runbook. A command reading the newly rendered
+file must not copy its values into Debug output, the journal or Controller output. Safe step
+summaries and metadata remain. Cancellation before the next primitive prevents that effect and
+cancellation during a child command uses the process runner cancellation path; prior published
+files are not rolled back.
+
+Agent journal v5 retains only bounded cleanup-parent metadata before private staging. Fresh
+exclusive ownership reclaims validated abandoned stages; live reconnect never deletes an active
+stage. Registration failure prevents staging, and cancellation after registration is checked again.
+Metadata release failure cannot conceal an already observed publication. Actual owned subprocess
+SIGKILL at private creation, after value write and after publication verifies cleanup, live-lock
+preservation, original-file preservation and no rollback of publication. Complete Linux integration
+and all provider/crash acceptance remain required.
+
+Storage CLI reads reuse the existing origin-bound private personal profile and one immutable TLS transport per invocation. They are bounded, uncached GET requests with redirects disabled. Status/shape failures do not print raw response bodies or partial results, and exact diagnostic fields are validated before human/JSON output. Protected API argument Debug is redacted; no token/profile/private runtime path is copied into diagnostics.
+
+Admin storage readers retain only immutable diagnostic views. An active Overview/selected-Agent purpose owns one in-flight GET and one deadline/poll timer, coalesces refreshes, checks route/auth/Agent identity and elapsed deadline before publication, and cancels on hidden/pagehide/context changes. Queued old timer identities cannot restart a replacement view. Permanent contract/auth/permission failures stop automatic reads; transient failures use bounded intervals. UI state never authorizes tasks or changes Agent liveness, and these reads do not extend the fixed human-session lifetime.
+
+`fleet demo` uses the guarded persistent Agent composition and journal, with an
+owned stop/join before its temporary data is removed. It does not advertise the
+storage profile on the removed unguarded direct-socket demo executor. Storage
+refusal does not gate existing output/final replay, cancellation, or exact signed
+receipt cleanup; actual database write failure still returns an error.

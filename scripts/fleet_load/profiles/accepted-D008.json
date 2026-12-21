@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "decision": "D-008",
+  "confirmed": true,
+  "confirmed_on": "2026-10-29",
+  "reference_sha256": "4576fd485c62cf181046b49a199b07af28408502ac37eb5eedd29de55f4606bd",
+  "representative_profile_sha256": "9429915746bfb6bce2b2836fe6cc1c3c8768edf6484b730fca3c7c43dc82ab6a",
+  "environment_sha256": "3538e4756a55b6aceca20699f6c20553e9a93d5f9525a4f7abf3545b50f44bed",
+  "soak": {
+    "agents": 16,
+    "jobs": 164,
+    "fanout": 4,
+    "job_period_ms": 15000,
+    "api_readers": 2,
+    "api_reads": 1202,
+    "api_think_ms": 1000,
+    "min_workload_seconds": 600
+  },
+  "criteria": {
+    "primary": "median-of-repetition-terminal-observed-p95",
+    "minimum_improvement": 0.2,
+    "primary_median_ceiling_seconds": 6.648475668020547,
+    "primary_worst_strict_ceiling_seconds": 7.924691074993461,
+    "api_regression": 0.1,
+    "api_p95_ceilings_seconds": {
+      "agents_read": 2.584664269030327,
+      "job_approve": 2.3538994170550724,
+      "job_create": 0.8999608650512528,
+      "job_detail": 4.500530109886313,
+      "jobs_read": 3.241635110951029,
+      "output_page": 3.5455956470337697
+    },
+    "rss_bytes": 1610612736,
+    "normal_errors": 0
+  }
+}

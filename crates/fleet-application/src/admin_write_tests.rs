@@ -1,5 +1,12 @@
 //! Fresh business permission decisions from canonical credential/account/mode state.
 
+struct TestAllowStorage;
+impl crate::storage_admission::NewWorkStorageCheck for TestAllowStorage {
+    fn check_new_work(&self) -> Result<(), crate::storage_admission::StorageAdmissionError> {
+        Ok(())
+    }
+}
+
 use super::*;
 
 #[test]
@@ -72,10 +79,14 @@ fn authorized_command_rejects_clock_rollback_between_preparation_and_canonical_c
             operation: &dyn AdminOperation,
             creation: &PreparedCommandJob,
             _: &CommandCreationMetadata,
+            storage: &dyn crate::storage_admission::NewWorkStorageCheck,
         ) -> Result<(), AdminCommandCommitError<Self::Error>> {
             creation
                 .authorize(&self.identity, principal, operation)
                 .map_err(AdminCommandCommitError::Authorization)?;
+            storage
+                .check_new_work()
+                .map_err(AdminCommandCommitError::Storage)?;
             self.committed = true;
             Ok(())
         }
@@ -109,6 +120,7 @@ fn authorized_command_rejects_clock_rollback_between_preparation_and_canonical_c
         },
         &CommandCreationMetadata::new(1, None, "explicit_ids", "[\"agent-clock\"]".to_owned())
             .unwrap(),
+        &TestAllowStorage,
     );
     assert!(matches!(
         result,

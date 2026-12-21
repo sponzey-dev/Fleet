@@ -48,6 +48,7 @@ Both paths clean bounded operational artifact tables:
 
 ## Current MVP Limits
 
+- The agreed [RES-004 storage plan](../.docs/domains/execution/features/RES-004-storage-pressure.md) is implemented with scoped acceptance in this version. It adds usage/capacity observation and protection of new work, without changing these cleanup paths or adding automatic deletion, TTL, or nonce compaction. Replay cutoff and long-term receipt/nonce retention remain separate decisions.
 - There is no retention configuration endpoint.
 - Multi-controller retention lease/leader election is not implemented.
 - Agent operational log chunks stored in `agent_log_chunks` are cleaned by both retention paths.

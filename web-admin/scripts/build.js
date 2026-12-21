@@ -11,6 +11,7 @@ copyFileSync(join(root, "index.html"), join(dist, "index.html"));
 copyFileSync(join(root, "styles.css"), join(dist, "styles.css"));
 copyFileSync(join(root, "app.js"), join(dist, "app.js"));
 copyFileSync(join(root, "api-client.js"), join(dist, "api-client.js"));
+for (const name of ["storage-view.js", "storage-panel.js", "storage-reader.js"]) copyFileSync(join(root, name), join(dist, name));
 copyFileSync(join(root, "admin-accounts.js"), join(dist, "admin-accounts.js"));
 copyFileSync(join(root, "job-observer.js"), join(dist, "job-observer.js"));
 copyFileSync(join(root, "job-output-reader.js"), join(dist, "job-output-reader.js"));

@@ -13,6 +13,296 @@ struct PgFixture {
 
 #[test]
 #[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_trusted_dispatch_claim_keeps_capacity_expiry_binding_and_owner_atomic() {
+    use crate::tests::dispatch_claim_tests::{assert_storage_claim_contract, input_parts};
+    use crate::tests::verification_storage_tests::Guard;
+    use fleet_application::{AssignmentDispatchClaim, DriftCheckJobRepository};
+    use fleet_domain::storage_pressure::CapacityBlockReason;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut fixture = fixture();
+    let (agent, job, task, envelope, now) = input_parts();
+    fixture.store.save_agent(agent).unwrap();
+    DriftCheckJobRepository::save_drift_check_job_with_assignments(
+        &mut fixture.store,
+        job,
+        &task,
+        std::slice::from_ref(&envelope),
+    )
+    .unwrap();
+    let snapshot = |client: &mut Client| {
+        let row=client.query_one("SELECT status,dispatched_at,last_error,nonce,payload_hash,signature,issued_at,expires_at FROM task_assignments WHERE id='task-claim'",&[]).unwrap();
+        (
+            row.get::<_, String>(0),
+            row.get::<_, Option<i64>>(1),
+            row.get::<_, Option<String>>(2),
+            row.get::<_, String>(3),
+            row.get::<_, String>(4),
+            row.get::<_, Option<String>>(5),
+            row.get::<_, i64>(6),
+            row.get::<_, i64>(7),
+        )
+    };
+    assert_storage_claim_contract(
+        |envelope, guard, clock| {
+            fixture
+                .store
+                .claim_new_task_assignment_for_dispatch(envelope, guard, clock)
+        },
+        || snapshot(&mut fixture.client),
+        &envelope,
+        now,
+    );
+    for expire_at_final in [false, true] {
+        let before = snapshot(&mut fixture.client);
+        let reads = AtomicUsize::new(0);
+        let clock = || {
+            if !expire_at_final || reads.fetch_add(1, Ordering::Relaxed) > 0 {
+                envelope.expires_at.as_system_time()
+            } else {
+                now
+            }
+        };
+        let available = Guard {
+            calls: AtomicUsize::new(0),
+            reject_at: usize::MAX,
+            reason: CapacityBlockReason::Unavailable,
+        };
+        assert_eq!(
+            fixture
+                .store
+                .claim_new_task_assignment_for_dispatch(&envelope, &available, &clock)
+                .unwrap(),
+            AssignmentDispatchClaim::Expired
+        );
+        assert_eq!(snapshot(&mut fixture.client), before);
+    }
+    for case in ["nonce", "target", "signature", "cancel", "disabled"] {
+        let mut expected = envelope.clone();
+        match case {
+            "nonce" => expected.nonce = fleet_domain::TaskNonce::new("other").unwrap(),
+            "target" => expected.target_agent_id = AgentId::new("other").unwrap(),
+            "signature" => {
+                expected.signature = Some(fleet_domain::TaskSignature::new("other").unwrap())
+            }
+            "cancel" => {
+                fixture
+                    .client
+                    .execute(
+                        "UPDATE jobs SET status='canceled' WHERE id='job-claim'",
+                        &[],
+                    )
+                    .unwrap();
+            }
+            "disabled" => {
+                fixture
+                    .client
+                    .execute("UPDATE agents SET status='disabled' WHERE id='a1'", &[])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = snapshot(&mut fixture.client);
+        let guard = Guard {
+            calls: AtomicUsize::new(0),
+            reject_at: 1,
+            reason: CapacityBlockReason::LowSpace,
+        };
+        assert_eq!(
+            fixture
+                .store
+                .claim_new_task_assignment_for_dispatch(&expected, &guard, &|| now)
+                .unwrap(),
+            AssignmentDispatchClaim::NotClaimed,
+            "{case}"
+        );
+        assert_eq!(guard.calls.load(Ordering::Relaxed), 0, "{case}");
+        assert_eq!(snapshot(&mut fixture.client), before);
+        fixture
+            .client
+            .execute("UPDATE jobs SET status='queued' WHERE id='job-claim'", &[])
+            .unwrap();
+        fixture
+            .client
+            .execute("UPDATE agents SET status='offline' WHERE id='a1'", &[])
+            .unwrap();
+    }
+    let available = Guard {
+        calls: AtomicUsize::new(0),
+        reject_at: usize::MAX,
+        reason: CapacityBlockReason::Unavailable,
+    };
+    assert_eq!(
+        fixture
+            .store
+            .claim_new_task_assignment_for_dispatch(&envelope, &available, &|| now)
+            .unwrap(),
+        AssignmentDispatchClaim::Claimed
+    );
+    assert_eq!(available.calls.load(Ordering::Relaxed), 2);
+    let before = snapshot(&mut fixture.client);
+    let blocked = Guard {
+        calls: AtomicUsize::new(0),
+        reject_at: 1,
+        reason: CapacityBlockReason::LowSpace,
+    };
+    assert_eq!(
+        fixture
+            .store
+            .claim_new_task_assignment_for_dispatch(&envelope, &blocked, &|| now)
+            .unwrap(),
+        AssignmentDispatchClaim::NotClaimed
+    );
+    assert_eq!(blocked.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(snapshot(&mut fixture.client), before);
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_trusted_verification_recovery_pages_preserve_order_and_rows() {
+    let mut fixture = fixture();
+    crate::tests::verification_storage_tests::assert_recovery_pages(&mut fixture.store);
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_trusted_verification_storage_preserves_pending_result_and_correlation() {
+    use crate::tests::verification_storage_tests::{Guard, input};
+    use fleet_application::storage_admission::NewJobCommitError;
+    use fleet_application::{RemediationRequestRepository, RemediationVerificationJobRepository};
+    use fleet_domain::storage_pressure::CapacityBlockReason;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut fixture = fixture();
+    let input = input(&mut fixture.store);
+    let before = fixture
+        .store
+        .find_remediation_request(&input.remediation_id)
+        .unwrap();
+    for (reject_at, reason) in [
+        (1, CapacityBlockReason::LowSpace),
+        (1, CapacityBlockReason::Unavailable),
+        (2, CapacityBlockReason::Stale),
+    ] {
+        let guard = Guard {
+            calls: AtomicUsize::new(0),
+            reject_at,
+            reason,
+        };
+        let result = fixture
+            .store
+            .commit_new_remediation_verification_job(input.clone(), &guard);
+        assert!(matches!(result,Err(NewJobCommitError::Storage(error)) if error.reason()==reason));
+        for table in [
+            "jobs",
+            "task_assignments",
+            "job_targets",
+            "remediation_verification_jobs",
+            "audit_events",
+        ] {
+            assert_eq!(
+                fixture
+                    .client
+                    .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            fixture
+                .store
+                .find_remediation_request(&input.remediation_id)
+                .unwrap(),
+            before
+        );
+    }
+    let available = Guard {
+        calls: AtomicUsize::new(0),
+        reject_at: usize::MAX,
+        reason: CapacityBlockReason::Unavailable,
+    };
+    let first = fixture
+        .store
+        .commit_new_remediation_verification_job(input.clone(), &available)
+        .unwrap();
+    assert!(first.created);
+    assert_eq!(available.calls.load(Ordering::Relaxed), 2);
+    let blocked = Guard {
+        calls: AtomicUsize::new(0),
+        reject_at: 1,
+        reason: CapacityBlockReason::LowSpace,
+    };
+    let existing = fixture
+        .store
+        .commit_new_remediation_verification_job(input, &blocked)
+        .unwrap();
+    assert!(!existing.created);
+    assert_eq!(existing.job_id, first.job_id);
+    assert_eq!(blocked.calls.load(Ordering::Relaxed), 0);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "remediation_verification_jobs",
+        "audit_events",
+    ] {
+        assert_eq!(
+            fixture
+                .client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            1,
+            "{table}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_trusted_drift_storage_commit_preserves_atomicity() {
+    let mut fixture = fixture();
+    let mut committed_count = 0i64;
+    for case in ["low", "unknown", "stale_at_commit", "warning", "normal"] {
+        let (job_id, committed) =
+            crate::trusted_drift_storage_tests::assert_guarded_case(&mut fixture.store, case);
+        committed_count += i64::from(committed);
+        let counts = fixture.client.query_one("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM job_targets),(SELECT count(*) FROM approval_requests)", &[]).unwrap();
+        assert_eq!(
+            (
+                counts.get::<_, i64>(0),
+                counts.get::<_, i64>(1),
+                counts.get::<_, i64>(2),
+                counts.get::<_, i64>(3)
+            ),
+            (committed_count, committed_count, committed_count, 0),
+            "{case}"
+        );
+        let row = fixture
+            .client
+            .query_opt(
+                "SELECT drift_policy_id,drift_policy_version,drift_purpose FROM jobs WHERE id=$1",
+                &[&job_id],
+            )
+            .unwrap();
+        if committed {
+            let row = row.unwrap();
+            assert_eq!(
+                (
+                    row.get::<_, String>(0),
+                    row.get::<_, i64>(1),
+                    row.get::<_, String>(2)
+                ),
+                ("trusted-policy".into(), 7, "evaluation".into())
+            );
+        } else {
+            assert!(row.is_none(), "{case}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
 fn postgres_authorized_remediation_commits_every_effect_or_rolls_back() {
     use fleet_application::admin_remediation::AdminRemediationError;
     let mut fixture = fixture();
@@ -348,9 +638,151 @@ fn postgres_authorized_cancellation_preserves_terminal_state_and_rolls_back_faul
 
 #[test]
 #[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_authorized_remediation_cancellation_is_atomic() {
+    let mut fixture = fixture();
+    let principal = assert_authorized_remediation_contract(&mut fixture.store);
+    cancel_contract_job(&mut fixture.store, &principal, "job-remed-contract-before").unwrap();
+    let row = fixture
+        .client
+        .query_one(
+            "SELECT status FROM remediation_requests WHERE id='remed-contract-before'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "canceled");
+    let repeated =
+        cancel_contract_job(&mut fixture.store, &principal, "job-remed-contract-before").unwrap();
+    assert!(repeated.canceled.is_empty());
+    let count: i64 = fixture
+        .client
+        .query_one(
+            "SELECT count(*) FROM audit_events WHERE action='remediation_job_canceled'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
+fn postgres_remediation_dispatch_expiry_and_rejection_are_atomic() {
+    use fleet_application::delivery::ControllerPreparedRemediation;
+    use fleet_application::{
+        DispatchAssignmentRepository, PrepareRemediationExecutionTransition,
+        RemediationExecutionTransition, RemediationJobResultStatus,
+    };
+    for expired in [true, false] {
+        let mut fixture = fixture();
+        let _principal = assert_authorized_remediation_contract(&mut fixture.store);
+        let job = JobId::new("job-remed-contract-before").unwrap();
+        let record = fixture
+            .store
+            .find_dispatch_remediation(&job)
+            .unwrap()
+            .unwrap();
+        let prior = record.status.clone();
+        let status = if expired {
+            RemediationJobResultStatus::Expired
+        } else {
+            RemediationJobResultStatus::Failed
+        };
+        let (updated, audit) = PrepareRemediationExecutionTransition::execute(
+            record,
+            job.as_str(),
+            RemediationExecutionTransition::Result(status),
+            "controller-dispatch",
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000),
+        )
+        .unwrap()
+        .unwrap();
+        let prepared = ControllerPreparedRemediation::new(prior, updated, audit);
+        if expired {
+            fixture
+                .store
+                .mark_job_expired(&job, std::time::UNIX_EPOCH, Some(&prepared))
+                .unwrap();
+        } else {
+            let row = fixture
+                .client
+                .query_one(
+                    "SELECT id FROM task_assignments WHERE job_id=$1",
+                    &[&job.as_str()],
+                )
+                .unwrap();
+            let task = TaskId::new(row.get::<_, String>(0)).unwrap();
+            fixture
+                .store
+                .mark_assignment_rejected(
+                    &task,
+                    std::time::UNIX_EPOCH,
+                    "fixture capability",
+                    Some(&prepared),
+                    Some(&AuditEvent {
+                        category: AuditCategory::Job,
+                        action: "assignment_rejected_capability".into(),
+                        actor: AuditActor::new("controller"),
+                        target: AuditTarget::new(job.as_str()),
+                        value: AuditValue::Plain("fixture".into()),
+                        occurred_at: std::time::UNIX_EPOCH,
+                    }),
+                )
+                .unwrap();
+        }
+        let row = fixture
+            .client
+            .query_one(
+                "SELECT status FROM remediation_requests WHERE id='remed-contract-before'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            row.get::<_, String>(0),
+            if expired { "expired" } else { "failed" }
+        );
+        let assignment = fixture
+            .client
+            .query_one(
+                "SELECT status FROM task_assignments WHERE job_id=$1",
+                &[&job.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            assignment.get::<_, String>(0),
+            if expired { "expired" } else { "rejected" }
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires explicitly marked disposable localhost PostgreSQL IAM fixture"]
 fn postgres_authorized_catalog_jobs_recheck_human_authority_and_roll_back_every_effect() {
     let mut fixture = fixture();
     let principal = assert_authorized_catalog_contract(&mut fixture.store);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "approval_requests",
+        "audit_events",
+        "job_catalog_runbook_provenance",
+    ] {
+        let column = match table {
+            "jobs" => "id",
+            "audit_events" => "target",
+            _ => "job_id",
+        };
+        let rows = fixture
+            .client
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE 'catalog-storage-%'"),
+                &[],
+            )
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(rows, 0, "storage rejection rolls back every {table} effect");
+    }
+
     let counts = |client: &mut Client| {
         client.query_one("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM job_catalog_runbook_provenance),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM job_targets),(SELECT count(*) FROM approval_requests),(SELECT count(*) FROM audit_events)",&[]).unwrap()
     };
@@ -386,6 +818,28 @@ fn postgres_authorized_catalog_jobs_recheck_human_authority_and_roll_back_every_
 fn postgres_authorized_structured_jobs_preserve_provenance_and_roll_back_faults() {
     let mut fixture = fixture();
     let principal = assert_authorized_structured_contract(&mut fixture.store);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "approval_requests",
+        "audit_events",
+    ] {
+        let column = match table {
+            "jobs" => "id",
+            "audit_events" => "target",
+            _ => "job_id",
+        };
+        let rows = fixture
+            .client
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE 'structured-storage-%'"),
+                &[],
+            )
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(rows, 0, "storage rejection rolls back every {table} effect");
+    }
     let row = fixture.client.query_one("SELECT drift_policy_id,drift_policy_version,drift_purpose FROM jobs WHERE id='structured-before-drift'",&[]).unwrap();
     assert_eq!(
         (
@@ -461,6 +915,30 @@ fn postgres_authorized_command_creation_rechecks_identity_and_commits_the_whole_
         .execute("DELETE FROM admin_tokens", &[])
         .unwrap();
     let principal = assert_authorized_command_contract(&mut fixture.store);
+    for table in [
+        "jobs",
+        "task_assignments",
+        "job_targets",
+        "approval_requests",
+        "audit_events",
+    ] {
+        let column = match table {
+            "jobs" => "id",
+            "audit_events" => "target",
+            _ => "job_id",
+        };
+        let rows = fixture
+            .client
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM {table} WHERE {column} LIKE 'guard-contract-storage-%'"
+                ),
+                &[],
+            )
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(rows, 0, "storage rejection rolls back every {table} effect");
+    }
     let actors=fixture.client.query("SELECT actor FROM audit_events WHERE target='guard-contract-before' AND action IN ('job_created','approval_requested') ORDER BY id",&[]).unwrap()
         .iter().map(|row|row.get::<_,String>(0)).collect::<Vec<_>>();
     assert_eq!(

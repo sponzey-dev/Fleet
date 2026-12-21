@@ -79,6 +79,17 @@ Controller/Git에는 참조만 남기고 bootstrap 설정/전용 credential 파�
 기존 실제 Agent는 여전히 DisabledSecretProvider를 사용한다. 선택한 backend가 이미 연결됐다고 가정하지 않는다.
 구체 보안/인수 계약은 [SEC-002](../domains/security/features/SEC-002-openbao-kv-v2.md)를 따른다.
 
+[RES-004 / D-020](../domains/execution/features/RES-004-storage-pressure.md)의 **현재 구현 경계**는
+순수 용량 판정과 application 관찰 port, 실제 filesystem adapter 및 bounded sampler owner다.
+Controller 새 접수/dispatch와 Agent 첫 실행의 로컬 보호를 연결하며, 주기 관찰·UI의 cache를 실행 권한으로 쓰지 않는다.
+느린 수집 중 store lock을 보유하거나 전체 store write를 막지 않는다. 기존 실행·보고·취소·receipt와 보존 경계는 유지한다.
+기존 crate 안에서 구현했으며 전체 runtime 이동·자동 삭제·복구 지원 확대는 포함하지 않는다.
+
+다음 [A-2 / D-021](../domains/execution/features/RES-003-remediation-verification.md)은 실제 final ingress와
+pending recovery가 같은 Application의 remediation 전이 준비를 사용하고, 기존 SQLite inbox transaction에서
+수정 요청·결과를 함께 확정하는 계획이다. durable 성공의 verification worker와 origin-only 해결 기반을 재사용한다.
+이는 구현 전 목표이며 late 무효과 disposition을 제외한 새 wire/저장/실행 계층을 전제하지 않는다.
+
 schema/API/receipt 필드는 이 표에 복사하지 않는다. 각각 [storage](../../docs/storage.md),
 [API](../../docs/api.md), [protocol](../../docs/protocol.md), [security](../../docs/security.md)를 수정 기준으로 삼는다.
 
@@ -115,6 +126,20 @@ Docker daemon·VM·LAN 서비스 상태를 다시 확인한 목록이 아니다.
 | live Postgres gate | task056에 disposable PG17 Store 13 tests 통과·container 제거 기록 | 실행 결과 재사용은 해당 source에 한정. 새 adapter 변경 시 다시 격리 실DB gate; 현재 Controller 지원 증거 아님 |
 | release artifacts/npm packages | wrapper 1종 + OS/arch 4종, standalone archives/signature scripts | 각 target/channel을 별도 실행 대상으로 관리. 이번에는 registry/network 배포 상태 확인·publish 안 함 |
 
+### P-06 검증 후 자원 상태
+
+P-06은 `.env`의 TEST_SERVER로 지정한 2 vCPU·약 4GB Linux VM에서 일반 사용자 소유의
+고정 `~/fleet-load` 경로를 재사용했다. 검증한 최신 Linux x86_64 Release는 이 경로의
+`fleet`과 로컬 `target/x86_64-unknown-linux-gnu/release/fleet`이며, macOS arm64 Debug는
+`target/debug/fleet`이다. 정확한 build 입력·해시와 측정 범위는
+[부하 측정 결과](../../docs/load-performance.md)와 해당 snapshot을 따른다.
+
+종료 시 시험 process·credential·DB·임시 archive·staging은 회수했고 lease는 해제했다.
+최신 실행 파일·공개 시험 도구·숫자 증거는 고정 경로에 보존한다. 참조가 없는 이전 Linux
+cross-Debug 실행 파일만 제거했으며, 공유 Cargo/npm/Docker cache와 게시된 release는 보존했다.
+운영 서비스 설치나 VM 재부팅은 이 시험에 포함하지 않았다. 이 목록은 이후 시험의
+가용성·소유권 재확인을 대신하지 않는다.
+
 ### 실행 산출물의 교체와 정리
 
 공식 대상마다 source 기준·version·checksum·설치 경로·service ExecStart/npm resolved binary를 식별한다.
@@ -127,3 +152,23 @@ Docker daemon·VM·LAN 서비스 상태를 다시 확인한 목록이 아니다.
 rehearsal rollback에 필요한 이전 binary/snapshot은 사용자 확인된 예외로 target·사유·해소 조건·정리 시점을
 남겨 제한 보존한다. 예외 종료 후 정리하고, 남아 있으면 ‘최신 파일만 유지 완료’라 하지 않는다.
 정리는 실제 구현/운영 작업 범위에서 수행하며 계획 문서 작성만으로 파일·VM·volume을 삭제하지 않는다.
+
+### RES-003 일반 산출물 보고 검증 자원
+
+이 단위는 기존 TEST_SERVER의 일반 사용자와 고정 `~/fleet-load/fleet`을 재사용했다.
+로컬 공식 경로는 `target/debug/fleet`(macOS arm64 Debug)와
+`target/x86_64-unknown-linux-gnu/release/fleet`(Linux x86_64 Release)이다. 현재 manifest0.0.20의
+미배포 source 기준으로 새 파일을 staging 검증한 뒤 교체했고, 실제 Linux 실행 참조와
+HTTPS 정적 자산11개를 대조했다. 정확한 source/target/digest는 로컬 검증 기록이 소유한다.
+
+소유 시험 경로 `~/fleet-artifact-recovery`의 user-level Controller·Agent2개와 별도 private
+credential/data만 사용했다. 운영 service·root 설치·VM reboot는 포함하지 않았다.
+공유 Cargo/npm/Docker cache와 게시된 release는 보존한다. 사용한 APFS staging 복제와
+중복 실행 파일은 최신 공식 파일 검증 뒤 제거했다. 공개 시험 도구·owner metadata·숫자 증거는
+재사용할 수 있지만, 재개 시 현재 소유권·실행 참조·TEST_SERVER와 source 기준을 다시 확인한다.
+
+브라우저 전용 연결 host가 미가용인 환경에서는 복구된 native Computer Use로 Chrome의
+별도 창을 사용했다. 실제 로그인·직접/catalog 결과·복구 산출물의 ID/본문/API digest·로그아웃을
+검증했고, 소유 창과 임시 시험 process/credential/data/SSH 연결을 정리했다. OS 인증서 신뢰
+설정은 바꾸지 않았다. 이 제한된 인수는 다른 복구 경로나 P-07 전체 출시·tag/npm publish의
+완료 근거가 아니다.

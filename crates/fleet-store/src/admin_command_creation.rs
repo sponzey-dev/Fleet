@@ -5,6 +5,7 @@ use crate::*;
 use fleet_application::admin_identity::{
     AdminAccessError, AdminMutationPrincipal, AdminOperation, AdminWriteRead,
 };
+use fleet_application::storage_admission::NewWorkStorageCheck;
 use fleet_application::{
     AdminCommandCommitError, AdminCommandJobRepository, CommandCreationMetadata, PreparedCommandJob,
 };
@@ -31,6 +32,7 @@ impl SqliteStore {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.connection,
@@ -40,6 +42,9 @@ impl SqliteStore {
         creation
             .authorize(self, principal, operation)
             .map_err(AdminCommandCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminCommandCommitError::Storage)?;
         if self
             .connection
             .query_row(
@@ -86,6 +91,9 @@ impl SqliteStore {
         creation
             .authorize(self, principal, operation)
             .map_err(AdminCommandCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminCommandCommitError::Storage)?;
         transaction.commit().map_err(persistence)
     }
 }
@@ -98,8 +106,9 @@ impl AdminCommandJobRepository for SqliteStore {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
-        self.commit_admin_command_record(principal, operation, creation, metadata)
+        self.commit_admin_command_record(principal, operation, creation, metadata, storage)
     }
 }
 
@@ -111,6 +120,7 @@ impl PostgresStore {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
         let args = serde_json::to_string(creation.task().args()).map_err(|_| {
             persistence(StoreError::Domain(
@@ -131,6 +141,9 @@ impl PostgresStore {
         creation
             .authorize(&adapter, principal, operation)
             .map_err(AdminCommandCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminCommandCommitError::Storage)?;
         {
             let mut transaction = adapter.transaction.borrow_mut();
             if transaction
@@ -170,6 +183,9 @@ impl PostgresStore {
         creation
             .authorize(&adapter, principal, operation)
             .map_err(AdminCommandCommitError::Authorization)?;
+        storage
+            .check_new_work()
+            .map_err(AdminCommandCommitError::Storage)?;
         adapter
             .transaction
             .into_inner()
@@ -187,7 +203,8 @@ impl AdminCommandJobRepository for PostgresStore {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), CommitError> {
-        self.commit_admin_command_record(principal, operation, creation, metadata)
+        self.commit_admin_command_record(principal, operation, creation, metadata, storage)
     }
 }

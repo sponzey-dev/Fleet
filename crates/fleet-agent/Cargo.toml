@@ -10,3 +10,15 @@ fleet-application = { path = "../fleet-application" }
 fleet-domain = { path = "../fleet-domain" }
 fleet-core = { path = "../fleet-core" }
 fleet-protocol = { path = "../fleet-protocol" }
+reqwest.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize = { version = "1.8", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio-rustls.workspace = true

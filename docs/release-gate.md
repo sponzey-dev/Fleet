@@ -6,6 +6,76 @@
 
 ## Required Local Gate
 
+The OpenBao path additionally requires the scoped SEC-002 acceptance matrix:
+two independently authorized Linux Agents, A-request/B-approve, exact private file bytes/mode,
+denied-target preservation and partial success; preview request counts of zero; actual KV/TLS/
+AppRole/TTL/revoke/rotation faults; Agent death, Controller restart, receipt loss and late G2
+metadata with no rerun; and value/credential scans of Fleet wire (including decoded report bodies),
+DB, journal, output, logs, API and artifact retrieval. Never replace these with compile-only evidence.
+Keep provider credentials and payloads out of evidence; recover only metadata/exact safe reports.
+Rehearse previous Agent journal migration and full-context legacy-signature rejection without
+deleting old records. Verify owner-scoped cleanup and the currently used binary hashes.
+Local ignored live-provider tests need explicitly prepared, private test fixtures; they are not
+enabled by a normal workspace test. This gate does not authorize production rollout or publishing.
+
+`npm run typecheck --workspace web-admin` now runs the pinned local TypeScript compiler
+for both execution environments after strict-config/source-coverage checks, followed by
+the independent API surface check. The pre-implementation TypeScript5.9.3 comparison
+found 1,662 identical diagnostics in `d9fafd0` and the then-current checkout. That is a
+historical failed baseline, not the diagnostic count of the modified source or a compiler PASS.
+Keep strict/checkJs/noEmit enabled.
+
+TypeScript5.9.3 and the Node/jsdom declarations are now exact, locked development dependencies.
+After the locked install below, the canonical command runs both compiler projects and the
+API surface stage. To run either stage separately:
+
+```bash
+npm run typecheck:compiler --workspace web-admin
+npm run typecheck:api --workspace web-admin
+```
+
+The compiler stage rejects missing/version-mismatched local compilers, weaker effective
+settings, unchecked sources and diagnostic suppressions. It does not download or use a global
+compiler. For direct diagnostic reproduction, the two underlying compiler invocations are:
+
+```bash
+node ./node_modules/typescript/bin/tsc --noEmit --pretty false --project web-admin/tsconfig.json
+node ./node_modules/typescript/bin/tsc --noEmit --pretty false --project web-admin/tsconfig.node.json
+```
+
+Either nonzero result fails strict verification. Do not use a global compiler or a download
+fallback. The Node project also imports browser modules, so its diagnostic count overlaps
+the browser project's count; do not add the two or compare that sum with the original baseline.
+
+D-018 now scopes this work to [UI-002](../.docs/architecture/quality-targets.md#ui-002),
+the independent first unit of [P-07](../.docs/plans/plan.md#p-07).
+The [UI-002 development plan](../.tasks/phase015/plan.md) requires zero strict diagnostics across all existing
+26 JavaScript targets and new sources, preserved API/UI behavior, and an actual compiler
+gate wired into local checks, CI and publish dependencies. Both current strict programs pass
+across the complete source union, and the canonical compiler/API stages are connected.
+The local release script runs this gate before Cargo and runtime checks. Cause-specific
+compiler/config/coverage/surface failures and recovery are checked using owned temporary copies.
+The [Admin quality workflow](../.github/workflows/admin-quality.yml) runs on unfiltered PRs and
+reusable release calls with read-only permissions. It selects Node `^24.15.0`, records the actual
+patch, installs the lock, and runs strict/API, Node tests and build. The release publish job
+requires it alongside the existing version/catalog/platform gates, without a status override.
+Local workflow/negative-configuration checks are separate from actual hosted execution;
+no hosted Admin quality run has been performed for this checkout. The default local release
+gate, fresh official native/Linux builds, actual compiled Controller asset checks and native
+Chrome1440/1024/768 checks have passed. Synthetic browser APIs are separate from the actual
+Controller static-asset probe; Linux binary runtime, manual/registry checks and publishing
+were not performed for this unit. Detailed results belong to the [UI-002 task records](../.tasks/phase015/task-list.md).
+UI-002 is locally accepted; this does not establish remaining recovery, retention or release acceptance.
+
+The UI-002 plan must check execution environments rather than assume every `scripts/`
+file runs under Node: `measure-output-render.js` is browser-only. The CI Node patch
+must satisfy the locked dependencies (installed jsdom30.1.3 requires `^24.15.0` on Node24).
+Acceptance also compares source/dist asset digests with HTTP responses from the rebuilt
+Controller, which embeds these assets at compile time. Source fixtures alone cannot
+prove the shipped binary contains the new UI. The [asset verifier](../web-admin/scripts/verify-admin-assets.js)
+compares all11 assets and the8-module browser import closure against source and static export,
+including HTTP status/MIME and exact digests. Rebuild and repeat this proof after asset changes.
+
 일반 개발 머신에서 release 후보를 확인할 때 실행한다.
 
 Web Admin의 DOM 검증은 jsdom 개발 의존성을 쓴다. 아래 npm ci는 여러 OS/CPU workspace의 metadata를 함께 설치하므로 --force를 쓰고 script 실행은 끈다. 제품 binary·platform 선택과 Trusted Publishing 정책은 바꾸지 않는다.
@@ -17,12 +87,12 @@ npm ci --workspace web-admin --force --ignore-scripts
 
 
 ```bash
+npm run typecheck --workspace web-admin
 cargo fmt --all --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 npm test --workspace @sponzey/fleet
 npm test --workspace web-admin
-npm run typecheck --workspace web-admin
 ./scripts/npm_local_pack_smoke.sh
 ./scripts/npm_platform_local_install_smoke.sh
 ./scripts/npm_demo_smoke.sh
@@ -66,6 +136,9 @@ cargo test -p fleet-runner output_chunks_keep_sequence_order
 cargo test -p fleet-cli persistent_command_final_result_replays_after_reopen_and_exact_receipt_cleans_it
 cargo test -p fleet-cli command_output_journal_failure_never_commits_a_final_summary
 cargo test -p fleet-cli persistent_runbook_no_artifact_final_result_is_journaled_and_replays_after_reopen
+cargo test -p fleet-cli ordinary_artifact -- --test-threads=2
+cargo test -p fleet-cli agent_capability_report_supports_catalog_templates_without_extra_privilege
+python3 -m unittest scripts.test_hardening_environment_guards
 cargo test -p fleet-cli persistent_runbook_final_result_is_journaled_even_when_output_queue_is_full
 cargo test -p fleet-cli runbook_final_status_reflects_failed_or_canceled_step_outcomes
 cargo test -p fleet-cli canceled_before_start_runbook_final_result_is_journaled_without_legacy_event
@@ -290,14 +363,14 @@ rg -n "follow-up|후속|not implemented|Planned|Current MVP Limits|Known Limits"
 
 허용 가능한 결과:
 
-- `docs/feature-matrix.md`의 `Planned` 또는 `Partial` 상태가 `.tasks/plan.md`의 남은 phase와 일치하는 경우
+- `docs/feature-matrix.md`의 `Planned` 또는 `Partial` 상태가 `.docs/plans/plan.md`의 후속 범위와 일치하며, 현재 실행 범위에 해당하는 항목은 `.tasks/plan.md`와도 일치하는 경우
 - `docs/release-notes-mvp.md`의 Known Limits가 아직 구현되지 않은 multi-controller scheduled drift/retention coordination, official release key publication, capability hardening follow-up을 명시하는 경우
 - README의 follow-up 설명이 즉시 사용 가능한 대체 command 또는 현재 제한을 함께 설명하는 경우
 
 허용하지 않는 결과:
 
 - 이미 구현된 기능을 current-state 문서에서 `not implemented`로 설명하는 경우
-- `.tasks/plan.md`의 phase와 맞지 않는 과거 `Task NNN` 참조가 남은 경우
+- current-state 설명에서 과거 `Task NNN`을 현재 작업처럼 안내하고 보관 기록·현재 기능 ID와 구분하지 않는 경우
 - policy, security, protocol 문서가 HTTP test-only, approval, audit, capability, replay 정책을 서로 다르게 설명하는 경우
 
 ## Completed MVP P0 Gate
@@ -316,7 +389,7 @@ signature smoke가 포함되어야 한다. 해당 smoke가 빠지면 release 후
 
 | Gate | Feature ID | Required validation / current distinction |
 | --- | --- | --- |
-| Runbook/artifact | RBK-001, RES-003 | render/checksum/metadata regression; Agent artifact pre-inbox replay와 file/DB orphan는 별도 미완료 |
+| Runbook/artifact | RBK-001, RES-003 | 일반 template의 bounded preflight·exact journal replay·pre-inbox crash·late terminal/secret 회귀와 실제 Linux direct/catalog 검증. Admin 인수는 별도 확인, file/DB orphan 정책은 후속 |
 | Remediation | DRF-001 | approval/job/result/audit, report 순서·freshness·owner·origin-only resolution, atomic rollback 회귀 |
 | Reliable reporting / Linux recovery | RES-001/002 | local replay/receipt/output coverage와 실제 Controller restart·Agent kill/restart·host reboot 사례를 구분. Linux 세 사례 미실행이면 P-01 미완료 |
 | Output observation | UI-001 | long-running/route return/race/auth/cancel, cursor/retention, request/byte baseline, 실제 browser |
@@ -333,7 +406,7 @@ signature smoke가 포함되어야 한다. 해당 smoke가 빠지면 release 후
 | Compliance audit | EXT-008 | tamper detection, signed manifest, restore·retention. WORM 주장 금지 |
 | Cross-platform | EXT-006 | capability별 실제 Windows/macOS 서비스·primitive/cancel gate |
 | Import/plugin | EXT-009/010 | subset unsupported report·no-execution import; signed manifest·disabled default·timeout/output limit |
-| Scale/load | QUA-001 | 승인한 hardware/workload·latency/resource/회귀 기준과 reproducible baseline/soak. 총 1000 Job 후보와 1000 output chunk fixture는 다름 |
+| Scale/load | QUA-001 | D-008의 단일2vCPU Linux VM/16Agent 대표3회·soak·단절/수신정지와 commit I/O 개선은 고정 수치·정확성 인수 통과([결과](load-performance.md)). 출시 대상 환경의 지원 규모/SLA는 별도 확정. 총1000Job 후보와1000output chunk fixture는 다름 |
 
 ## Release Gate 원칙
 
@@ -342,7 +415,7 @@ signature smoke가 포함되어야 한다. 해당 smoke가 빠지면 release 후
 일반 HTTP fixture·합성 DB row·PG feature compile을 실제 HTTPS 로그인/실DB 인수로 세지 않는다.
 로그인 부하에서 worker/queue 한도·typed 거절, 기존 heartbeat·작업 deadline·중복 없음과
 protected-read/RSS 관측을 보고한다. 같은 조건이 아닌 측정을 속도 개선이나 전체 Fleet SLA로 표현하지 않는다.
-Node typecheck script의 API surface/config 검사는 실제 TypeScript compiler 실행과 구분한다.
+`typecheck:api`의 API surface 검사는 `typecheck:compiler`의 실제 TypeScript 실행과 구분한다.
 registry publish·배포 archive/signature·glibc release baseline·root/reboot gate는 해당 출시 범위에서 별도 수행한다.
 
 - release gate는 runtime env patch나 숨은 config file을 요구하지 않아야 한다.
@@ -350,3 +423,19 @@ registry publish·배포 archive/signature·glibc release baseline·root/reboot 
 - HTTPS smoke는 production path가 문서상 존재함을 확인해야 한다.
 - Web Admin smoke는 API schema와 UI client가 어긋나지 않게 해야 한다.
 - registry smoke는 사용자 설치 경로에서 `fleet --help`가 실행되는지 확인해야 한다.
+
+### Ordinary template result recovery evidence
+
+RES-003 uses owned user-level Linux HTTPS processes and two real Agents. Pin source/binary/target,
+normal direct/catalog creation and approval, pre-inbox committed final before restart, lost receipt,
+Controller restart and real G2/dispatched-cancel late disposition. Compare exact report/artifact
+IDs/digests, API downloads, one execution marker, inbox/audit/metadata counts and signed-receipt
+cleanup. Unknown before final commit must never rerun. Inspect active owner state only through a
+safe oracle; repeatedly stopping the Agent can itself interrupt its transport. Logical quota, actual
+SQLite FULL injection and an exhausted physical device are different tests.
+
+The shared-host local gate is run with bounded jobs2/testthreads2. The existing SQLite killed-writer
+helper's exact stdout marker parser does not work with inherited RUST_TEST_THREADS=1 because libtest
+prefixes the marker on that mode; this is a test-harness framing constraint, not a database failure.
+Focused isolated tests, manual/root checks, hosted Actions, registry/publish and actual browser
+verification must be reported separately. Source/binary ownership and cleanup remain required.

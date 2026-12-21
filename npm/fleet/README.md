@@ -108,7 +108,7 @@ fleet upgrade --dry-run
 GitHub Actions release:
 
 1. Configure npm Trusted Publisher for the wrapper and all four platform
-   packages using GitHub organization `sponzey-lab`, repository `Fleet`, and
+   packages using GitHub organization `sponzey-dev`, repository `Fleet`, and
    workflow filename `npm-release.yml`.
 2. Allow `npm publish` for each Trusted Publisher configuration. Leave the npm
    environment field empty unless the workflow job is updated to use the same
@@ -129,5 +129,5 @@ Linux release binaries are built on Ubuntu 22.04 to avoid requiring glibc 2.39 f
 
 Sponzey Fleet and the distributed `fleet` binaries are licensed under
 `AGPL-3.0-only`. See the repository
-[`LICENSE`](https://github.com/sponzey-lab/Fleet/blob/main/LICENSE) file and
-[license notes](https://github.com/sponzey-lab/Fleet/blob/main/docs/license.md).
+[`LICENSE`](https://github.com/sponzey-dev/Fleet/blob/main/LICENSE) file and
+[license notes](https://github.com/sponzey-dev/Fleet/blob/main/docs/license.md).

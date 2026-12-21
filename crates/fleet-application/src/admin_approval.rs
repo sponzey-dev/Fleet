@@ -17,6 +17,7 @@ pub enum AdminApprovalDecision {
 pub enum AdminApprovalError {
     Access(AdminAccessError),
     Domain(JobError),
+    Storage(crate::storage_admission::StorageAdmissionError),
 }
 
 impl From<AdminAccessError> for AdminApprovalError {
@@ -29,6 +30,7 @@ impl Display for AdminApprovalError {
         f.write_str(match self {
             Self::Access(_) => "approval authority or persistence rejected",
             Self::Domain(_) => "approval transition rejected",
+            Self::Storage(_) => "new remediation Job rejected by storage protection",
         })
     }
 }

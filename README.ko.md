@@ -46,7 +46,8 @@ Fleet의 목표는 반복되는 서버 운영 작업을 쉽게 재현하고, 검
    Controller가 작업에 서명하면 Agent가 이를 검증한 뒤 실행합니다.
 5. Agent별 진행 상태, 출력, 최종 결과와 감사 기록을 확인합니다. 필요하면 취소할 수 있고,
    실행에는 제한 시간이 있습니다.
-6. 지속적인 상태 점검이 필요하면 Policy를 배정하고 drift check 일정을 설정합니다.
+6. 지속적인 상태 점검이 필요하면 **Agents**에서 대상을 선택합니다. **Policies & Drift**에서
+   Agent ID와 정책 ID를 확인한 뒤 정책을 배정하고 drift check 일정을 설정합니다.
    Remediation 제안을 검토·승인해 수정 Runbook을 실행하고, 검증 결과를 확인합니다.
 
 **Job**은 운영자가 요청한 작업이고, **Assignment**는 그 Job을 Agent 한 대에서 처리하는
@@ -56,7 +57,7 @@ Fleet의 목표는 반복되는 서버 운영 작업을 쉽게 재현하고, 검
 | --- | --- |
 | Agent 관리 | 등록, label, 연결 상태, 컴퓨터 정보(facts), 실행 가능 기능 선언, 사용량(metrics) snapshot |
 | 명령 실행 | 대상 미리 보기, 여러 Agent의 개별 작업 상태, 출력 수집, 승인 검사, 취소와 timeout |
-| Runbook | package·service·file copy·template 작업을 YAML 단계로 표현하고 서명된 Job으로 원격 실행. `fleet apply`는 현재 문서 검증만 하며 실행하지 않음 |
+| Runbook | package·service·file copy·template 작업을 YAML 단계로 표현하고 서명된 Job으로 원격 실행. `fleet apply`는 비밀 참조 문법을 포함해 문서만 검증하며 저장소 조회·실행은 하지 않음 |
 | Policy와 remediation | 정기 상태 검사, drift 이력, 승인된 수정, 새로운 검증 증거를 바탕으로 한 해결 처리 |
 | 공개 Git catalog | 공개 HTTPS 저장소 등록, 제한된 sync와 문서 검증, 명시적인 revision 활성화와 문서 출처 기록. 활성화 자체는 작업 실행이 아님 |
 | 운영 인터페이스 | Controller가 제공하는 Web Admin, CLI, 보호된 REST API, OpenAPI와 Swagger UI |
@@ -67,43 +68,97 @@ stdout/stderr입니다. 목적이 다르므로 별도 기록으로 다룹니다.
 운영하는 데 필요한 가시성을 제공하며, 전체 모니터링·로그 분석·알림 플랫폼을 대체하는
 것을 목표로 하지 않습니다.
 
-## 현재 개발 상태와 지원 범위
+## v0.1.14 릴리스
 
-이 정의는 **2026-10-23 저장소 상태**를 기준으로 확인했습니다. 현재 checkout의 기준은
-tag `v0.0.20`(`6683792`)이고 manifest도 `0.0.20`입니다. 작업 트리에는 그 tag 이후의
-미커밋 보고 전달·복구 변경도 들어 있습니다. 이 README는 현재 checkout을 설명하며,
-최신 공개 버전이나 npm 배포물에 이 변경이 포함됐는지까지 확인한 것은 아닙니다.
+[바이너리와 서명된 체크섬 다운로드](https://github.com/sponzey-dev/Fleet/releases/tag/v0.1.14) · [npm 패키지](https://www.npmjs.com/package/@sponzey/fleet/v/0.1.14) · [상세 릴리스 노트](docs/release-notes-mvp.md)
+
+v0.0.20 이후 변경 사항
+
+- **Controller와 Agent를 함께 업그레이드하세요.** 먼저 Controller를 백업하고 대기 중인 작업을 마무리하세요. 프로토콜 v2는 v1 연결과 필수 실행 정보가 빠진 기존 서명 작업을 거절합니다. 대기 작업을 다시 요청하기 전에는 기존 실행 여부를 확인하세요.
+- 개인 운영자 계정과 역할을 지정하고 CLI 토큰을 발급·회수할 수 있습니다. 감사 기록에서 작업을 요청하고 승인한 운영자를 확인할 수 있습니다.
+- Run과 Runbooks에서 Agent 또는 라벨을 각각 선택합니다. 대상이 변경되면 확인이 해제되고, 저장된 출력에서 승인과 감사 기록을 추적할 수 있습니다.
+- 새 작업을 시작하기 전에 저장 공간을 확인합니다. 연결 중단 후에는 저장된 결과를 다시 전달하고 실행 여부가 불확실하면 직접 확인하도록 안내합니다. 정책 수정 후에는 새 검사로 원래 위반의 해결 여부를 검증합니다.
+- Linux Controller 서비스 설치 시 HTTPS를 설정할 수 있습니다. 지원되는 비밀값 템플릿에는 OpenBao KV v2 참조를 사용할 수 있습니다. [업그레이드 및 복구 범위](docs/release-notes-mvp.md)를 확인하세요.
+
+## 현재 개발 상태와 지원 범위
 
 핵심 운영 흐름은 구현되어 있습니다. 운영 안정성 보강과 일부 사용자 흐름은 진행 중입니다.
 
 | 분야 | 현재 경계 |
 | --- | --- |
 | 운영 구성 | 단일 Controller·SQLite·Linux Agent가 주된 경로. macOS binary와 명령 실행은 있지만 서비스 관리와 호스트 정보 수집은 Linux와 동등하지 않음 |
-| 결과 전달 | Persistent Command와 artifact가 없는 Runbook에는 로컬 보고 journal, 재전송, 서명된 저장 확인, 출력 조각 확인이 구현됨. DriftCheck 증거와 최종 보고도 receipt를 사용함. Artifact를 만드는 Runbook 보고, 직접 one-shot 결과, Drift 실행 복구에는 별도 한계가 있음. [Protocol 문서](docs/protocol.md) 참고 |
+| 결과 전달 | Persistent Command와 일반 Runbook에는 plain 템플릿 산출물을 포함한 로컬 보고 journal, 동일 결과 재전송, 서명된 저장 확인과 출력 조각 확인이 구현됨. 비밀 Runbook은 본문 없는 보고를 유지함. DriftCheck 증거와 최종 보고도 receipt를 사용함. Drift 실행 복구에는 별도 한계가 있음. [Protocol 문서](docs/protocol.md) 참고 |
 | 장애 복구 | 실행 결과를 확인할 수 없으면 `failed`와 `execution_outcome_unknown` 같은 사유로 표시하고 자동 재실행하지 않음. 외부 변경이 정확히 한 번 일어나거나 프로그램 출력의 모든 byte를 수집했다는 보장은 아님 |
 | PostgreSQL | 선택 feature로 adapter와 repository test가 존재함. 현재 Controller는 Assignment·보고 복구가 지원되지 않는 Postgres 구성을 시작 단계에서 거부하므로, 이 checkout의 사용 가능한 runtime 경로는 SQLite임 |
 | Web Admin | Run/Runbooks 공통 Job 관찰은 일시정지·재개, 늦은 응답 차단과 부분 성공을 포함한 종료 결과를 지원함. 저장 출력의 page 조회와 이력 탐색은 구현됨. SQLite 관찰 경로의 Linux·브라우저·출력 비용 검증을 마쳤음. 활성 catalog Runbook을 검토해 승인 요청으로 제출하고 대상과 Job의 원래 출처를 보존함. 이 checkout에서 공개 Git부터 실행 결과까지 두 Linux Agent와 실제 브라우저로 제한된 범위의 인수를 검증함 |
-| 운영자 계정과 secret | Bootstrap 인증·role별 권한 검사와 로컬 `fleet controller admin init-owner` / `recover-owner` 명령이 있음. 개인 HTTP 로그인·session/logout·설정과 cookie/PAT 인증 기반은 연결됨. owner 계정 조회·생성·변경·reset도 연결됨. 본인 password 변경/PAT 발급·조회·회수도 연결됨. Command·DriftCheck·직접/카탈로그 Runbook 생성·승인/거절·명시적 취소·수동 만료·remediation 승인 요청/Job 생성은 원자 업무 transaction에서 최신 권한을 재검증함. 개인 Admin 로그인·계정 화면은 연결됨. 개인 CLI token 입력/profile 연결은 구현됨. 이 checkout에서 두 사용자 HTTPS 브라우저/API/CLI·회수 중 Linux Agent 실행·복구/restore·제한된 인증 부하 인수를 검증함. 미배포 변경이며 운영 용량이나 출시 인수 완료를 뜻하지 않음. OIDC/project RBAC·외부 SecretProvider는 별도 후속 범위. [로컬 계정 계약](.docs/domains/identity/features/IAM-001-auth-contract.md) 참고. |
+| 운영자 계정과 secret | Bootstrap 인증·role별 권한 검사와 로컬 `fleet controller admin init-owner` / `recover-owner` 명령이 있음. 개인 HTTP 로그인·session/logout·설정과 cookie/PAT 인증 기반은 연결됨. owner 계정 조회·생성·변경·reset도 연결됨. 본인 password 변경/PAT 발급·조회·회수도 연결됨. Command·DriftCheck·직접/카탈로그 Runbook 생성·승인/거절·명시적 취소·수동 만료·remediation 승인 요청/Job 생성은 원자 업무 transaction에서 최신 권한을 재검증함. 개인 Admin 로그인·계정 화면은 연결됨. 개인 CLI token 입력/profile 연결은 구현됨. 이 checkout에서 두 사용자 HTTPS 브라우저/API/CLI·회수 중 Linux Agent 실행·복구/restore·제한된 인증 부하 인수를 검증함. 검증 범위는 시험한 구성에 한정됨. OIDC/project RBAC는 후속 범위이며, 제한된 OpenBao KV v2는 persistent Agent에 연결됨. [로컬 계정 계약](.docs/domains/identity/features/IAM-001-auth-contract.md) 참고. |
 | 검증 | 로컬 release 검사·실제 PostgreSQL Store 계약·persistent Command 재시작/재부팅·장시간 UI/catalog·개인 계정 HTTPS/Linux의 제한된 인수 기록이 있음. 명시된 경로의 증거이며 모든 실행 경로의 완전한 복구·운영 용량·향후 기능의 출시 준비까지 검증한 것은 아님 |
 
 Controller와 Agent는 protocol v2를 사용하며 함께 업그레이드해야 합니다. v1 상호운용이나
 혼합 버전 fallback은 지원하지 않습니다. 기존 로컬 데이터 migration과 백업·복구 안전장치는
 계속 유지합니다.
 
-장기 확장에는 완전한 mTLS client 인증서 검증, 외부 secret·S3 adapter, 팀 계정 체계,
+장기 확장에는 완전한 mTLS client 인증서 검증, 추가 secret·S3 adapter, 팀 계정 체계,
 HA coordination, Windows service, 알림, 서명된 자동 업데이트가 있습니다.
 현재 지원 완료 기능으로 소개하지 않습니다. Ansible 연동도 향후 일부 문법을 가져오는
 bridge이며 완전 호환을 목표로 하지 않습니다. CI/CD나 endpoint 보안 제품도 Fleet의
 포지션이 아닙니다. 원래 제안의 Team/Enterprise edition은 향후 제품 구상이며,
 상용 제공 범위와 가격이 이 저장소에서 확정된 것은 아닙니다.
 
-상세 문서는 [문서 지도](.docs/README.md)에서 시작하세요.
-[제품 범위](.docs/product/overview.md), [기능 지도](.docs/product/capabilities.md),
-[전체 계획](.docs/plans/plan.md)을 연결해 두었습니다. 확정한 순서는 장애 복구 검증,
-장시간 작업 관찰, catalog에서 실행까지 연결, 개인 계정·실제 SecretProvider,
-측정 기반 성능 개선입니다. 리팩토링은 각 기능의 경계별로 진행합니다.
+[프로젝트 계획](.docs/plans/plan.md#user-acceptance)에서 운영자가 직접 확인할 세 차수를 볼 수 있습니다.
+연결된 Agent 한 대를 찾고, 명령을 승인해 출력을 확인한 뒤, 같은 Job을 다시 열어 감사 기록에서 요청자와 승인자를 찾습니다.
+계획에는 이전 Linux·카탈로그·계정·OpenBao 인수 근거도 연결했습니다.
+기능별 계약은 [문서 지도](.docs/README.md), 16-Agent 실험 조건과 결과는 [측정 보고서](docs/load-performance.md)에서 확인할 수 있습니다.
+
+이번 버전에는 저장소 상태 조회와 새 실행 보호가 구현돼 있습니다.
+Controller와 Agent가 실제로 쓰는 저장 위치의 남은 공간, 파일 사용량과 증가량을 측정합니다.
+보호된 API, `fleet storage status`, Overview와 Agent 상세에서 같은 서버 상태·정확한 바이트 수·관찰 시각을
+확인할 수 있습니다. 물리 공간, 일부만 집계된 사용량, 보고 journal의 논리 한도는 따로 표시합니다.
+
+공간이 부족하거나 측정할 수 없거나 판단이 오래되면 새 Job 접수·첫 전송·Agent의 첫 호스트 작업을 막습니다.
+명령, 직접·카탈로그 Runbook, Drift와 지원되는 remediation의 새 Job 생성 경로에 적용됩니다.
+진행 중인 작업, 결과 재전송, 취소와 정확한 저장 확인 정리는 기존 경로를 유지합니다.
+대기 작업은 원래 승인·대상·기한 안에서 첫 실행만 이어가며, 이미 거절되거나 끝난 작업은 자동으로 다시 실행하지 않습니다.
+실행 경로별 복구 한계는 [프로토콜 계약](docs/protocol.md)에서 확인할 수 있습니다.
+
+`fleet controller start`와 `fleet agent start`에서 `--storage-block-bytes`(기본 `268435456`, 256 MiB),
+`--storage-warn-bytes`(기본 `1073741824`, 1 GiB)를 받을 수 있습니다. 시작할 때 한 번 읽으며
+`0 < block < warn`이어야 합니다. 기준값과 수집 예산은 격리 측정으로 정했습니다.
+공간 검사는 용량을 예약하거나 나중의 쓰기 성공을 보장하지 않습니다. 자동 삭제·TTL·nonce 정리는 추가하지 않습니다.
+
+제한된 Linux·HTTPS·두 Agent·실제 Admin 검증과 기본 로컬 출시 전 검사를 통과했습니다.
+[지원 범위와 한계](.docs/domains/execution/features/RES-004-storage-pressure.md)를 함께 확인하세요.
+
+[정책 수정 결과와 재검증](.docs/domains/execution/features/RES-003-remediation-verification.md)은 합의한 범위에서
+Linux와 Chrome 검증을 통과했습니다. 승인된 수정은 재검증 Job 하나를 만들며, 새 검증이 정책에 부합하면
+원래 위반을 해결합니다. Admin에서 관련 Job과 위반 기록의 ID를 확인할 수 있습니다.
+Ubuntu x86_64 시험 서버에서 재부팅 후 Agent 두 대가 다시 연결됐고, 작업 출력과 정책 수정 이력이 보존됐습니다. 같은 환경에서 SQLite 업그레이드와 롤백도 확인했습니다. [Linux 인수 범위](.docs/plans/plan.md#p-07)
+
+`fleet login`으로 개인 토큰을 저장했다면 터미널에서 같은 보호 API를 조회할 수 있습니다.
+
+```sh
+fleet storage status
+fleet storage status --agent-id agent-1
+fleet storage status --agent-id agent-1 --json
+```
+
+상태·이유·정확한 바이트 수·증가량·관찰 시각(UTC 밀리초)을 보여줍니다. 알 수 없는 값은 `unknown`이며,
+JSON의 정수는 정밀도를 유지하는10진 문자열입니다. 기존 `.fleet/cli-profile.json`을 읽고, 다른 프로필은
+`--profile-path`로 고릅니다. endpoint 미지원·잘못된 응답·인증 실패는 오류로 끝나며, 선택한 Agent 조회가 실패하면
+부분 성공을 출력하지 않습니다. Controller와 Agent 값은 각각의 관찰 결과입니다. H/W 변경은 다음 Controller/Agent 시작 명령에 넣으세요. 상태 조회 명령은 읽기 전용입니다.
+
 구현 세부와 제한은 [기능표](docs/feature-matrix.md)와 protocol·storage·security 계약을
 함께 참고하세요. [초기 제안](.docs/archive/project-proposal.md)은 현재 계획이 아닌 이력입니다.
+
+일반 템플릿 Runbook은 결과를 보내기 전에 `<data-dir>/agent/journal/reports.sqlite3`에
+출력과 산출물을 기록합니다. 연결이 끊기거나 Agent가 다시 시작돼도 같은 ID와 내용으로
+보고를 다시 보냅니다. 파일을 다시 읽거나 작업을 다시 실행하지 않습니다. 파일은 바뀌었지만
+최종 결과를 저장하기 전에 중단됐다면 결과 불명으로 남깁니다. 이미 취소되었거나 결과 불명으로
+끝난 작업은 늦은 성공 보고로 성공 처리하거나 산출물을 새로 게시하지 않습니다.
+
+SecretRef가 있는 Runbook은 기존 본문 없는 보고를 유지합니다. 저장한 출력 조각의 전달 확인은
+프로그램이 만든 모든 byte를 수집했다는 뜻이 아닙니다. 이미 저장 확인 후 지운 보고를 과거
+백업에서 되살리는 보장도 없습니다. 자세한 범위는 [보고 계약](docs/protocol.md)을 참고하세요.
 
 ## 서비스 형태와 구성
 
@@ -120,6 +175,10 @@ Controller, Agent, 운영자 CLI 역할을 제공합니다.
 Controller 하나에 여러 Agent를 연결할 수 있습니다. 현재 설계는 활성 Controller 한 대를
 전제로 하며, HA나 multi-tenant 운영은 완성되지 않았습니다. 실제 운영과 장시간 실행에서는
 내장 TLS 또는 HTTPS reverse proxy를 통해 HTTPS/WSS를 사용합니다.
+
+Controller 데이터는 로컬 디스크에 보관하세요. SQLite는 WAL과 FULL 커밋을 사용합니다.
+Unix에서는 Ctrl+C나 SIGTERM으로 Controller를 종료하고, 종료가 끝난 뒤 백업하세요.
+강제 종료나 장애가 있었다면 먼저 다시 실행해 복구한 뒤 정상 종료하고 백업합니다.
 
 배포 형태는 npm wrapper와 Linux/macOS arm64/x64별 binary package, standalone release
 archive입니다. Linux 서비스 명령은 systemd를 대상으로 합니다. macOS package 배포가
@@ -202,7 +261,8 @@ fleet demo
 ```
 
 임시 Controller와 Agent를 만들고, 작은 작업을 실행한 뒤 Web Admin 주소를 보여줍니다.
-데모가 끝나면 임시 데이터는 자동으로 정리됩니다.
+일반 실행과 같은 저장 공간 보호·persistent Agent·보고 journal을 사용합니다.
+데모가 끝나면 로컬 세션을 종료하고 임시 데이터를 자동으로 정리합니다.
 
 ## 꼭 알아야 할 값 세 가지
 
@@ -319,11 +379,14 @@ fleet agent start --data-dir ./fleet-agent
 이 터미널도 계속 열어 두세요. Web Admin을 새로 고치면 Agent 목록에
 `my-first-agent`가 보여야 합니다.
 
-연결을 한 번만 확인하고 종료하려면 다음처럼 실행합니다.
+Controller 세션 하나만 열려면 다음처럼 실행합니다.
 
 ```bash
 fleet agent start --data-dir ./fleet-agent --once
 ```
+
+Agent는 첫 heartbeat 뒤에도 연결을 유지하고 대기 중인 서명된 작업을 실행할 수 있습니다.
+`--once`를 지정하면 세션이 끝나거나 첫 연결 시도가 실패할 때 재접속 없이 종료합니다.
 
 일반 실행에서는 네트워크나 Controller가 잠시 끊겨도 Agent가 계속 재접속을
 시도합니다.
@@ -487,14 +550,39 @@ Agent가 연결된 뒤 Web Admin에서 다음 작업을 할 수 있습니다.
 - Agent online/offline 상태와 inventory 확인
 - facts, metrics, drift history, 안전하게 정리된 Agent log 확인
 - command와 runbook job 생성
-- 여러 Agent 작업을 만들기 전에 selector 대상 미리 보기
+- Run에서 Agent 한 대를 직접 선택하거나 라벨로 찾은 대상 미리 보기
 - Agent별 assignment 상태와 job output 확인
 - approval 요청 생성, 승인, 거절
 - policy 저장·배정과 drift check 일정 설정
 - 공개 catalog source, 검증된 revision, runbook/policy 메타데이터 확인
 - remediation 진행 상태와 audit event 확인
 
-**Run**이나 **Runbooks**에서 작업 기록을 선택하면 **Selected job** 영역이 열립니다.
+**Agents**의 **Search by Agent name or ID**로 현재 목록을 좁히고, 결과 행을
+열어 전체 ID를 확인할 수 있습니다.
+소유자와 관리자는 Agent 상세에서 **Revoke Agent key**를 선택할 수 있습니다.
+확인창에서 전체 Agent ID를 대조하세요. 키를 회수하면 현재 연결이 종료됩니다.
+**Run**의 **One Agent**에서는 키가 회수된 Agent가 표시되며 선택할 수
+없습니다. 작성 중인 대상의 키가 회수되면 대상과 실행 여부를 다시 확인하세요.
+입력한 프로그램과 인자는 보존됩니다.
+Agent 상세에서 **Prepare command**를 선택하면 해당 Agent를 대상으로 **Run**이
+열립니다. 작성 중인 프로그램과 인자는 유지되고 실행 확인 체크는 해제됩니다.
+제출 전에 **One Agent**에 표시된 이름과 ID를 확인하세요.
+실행을 확인한 뒤 다른 Agent를 선택하면 초안은 유지되고 새 대상의 실행을 다시 확인해야 합니다.
+**Runbooks**에서 YAML을 직접 제출할 때는 해당 폼의 **One Agent**에서 대상을 고르세요.
+처음에는 선택한 대상이 없으며 **Agents** 목록의 선택과 독립적으로 동작합니다.
+두 폼 모두 라벨로 대상을 고르려면 **Label selector**에서 **Preview targets**로 미리 봅니다.
+라벨 조건을 수정하면 미리보기와 실행 확인 체크가 지워집니다. 미리보기 이후 라벨이
+바뀔 수 있으므로 승인 전에 저장된 대상을 다시 확인하세요.
+**Argument format**의 기본값은 **Space-separated**입니다. 공백이나 따옴표를
+그대로 전달하려면 **One field per argument**를 선택하고 **Add argument**로
+인자마다 입력칸을 추가하세요. 빈 입력칸은 빈 문자열 한 개를 전달합니다.
+**Approvals**에서 단일 Agent 명령의 승인 행에 표시된 대상 Agent ID, 실행 파일,
+번호로 구분된 인자를 확인한 뒤 **Approve**를 선택하세요.
+
+**Run**이나 **Runbooks**의 **Filter by Job ID**에 Job ID 일부를 입력하면 현재 불러온
+작업 기록을 좁힐 수 있습니다. 입력을 지우면 전체 목록이 돌아옵니다. 행을 선택하면
+**Selected job** 영역이 열립니다.
+명령 Job에서는 Assignment 표 위에서 저장된 실행 파일과 순서별 인자를 원래 결과 및 출력과 함께 확인할 수 있습니다.
 Agent별 Assignment와 마지막 정상 갱신 시각은 관찰 상태와 따로 표시됩니다.
 **Pause observation**은 조회만 멈추며 실행 중인 작업을 취소하지 않습니다.
 **Resume observation**을 누르면 Controller에서 다시 조회합니다. 다른 메뉴로 갔다가
@@ -502,6 +590,12 @@ Agent별 Assignment와 마지막 정상 갱신 시각은 관찰 상태와 따로
 지우고 Job·artifact 조회를 중단합니다.
 같은 작업 기록을 두 화면에서 모두 열 수 있습니다. 좁은 화면에서는 Tab 키로
 Assignment 표에 이동한 뒤 방향키로 오른쪽 열을 읽을 수 있습니다.
+
+**Run**에서 완료된 작업은 상태 옆의 **View job audit**로 감사 기록을 엽니다.
+해당 Job ID의 이벤트와 기록된 요청자·승인자를 볼 수 있습니다. 이전 페이지는
+**Load more**로 이어 읽고, 메뉴의 **Audit**를 선택하면 전체 기록으로 돌아갑니다.
+**Audit**의 Job 생성·승인 기록에서 **View job result**를 선택하면 **Run**에서
+해당 Job의 실행 결과를 볼 수 있습니다.
 
 권한이나 연결 오류는 관찰을 멈추거나 잠시 재시도하게 할 뿐, 작업 실패를 뜻하지
 않습니다. Artifact를 열어 볼 때도 관찰이 일시정지되며 직접 재개할 수 있습니다.
@@ -700,8 +794,20 @@ sudo fleet agent status-service
 sudo fleet agent logs-service
 ```
 
-Controller service 명령도 같은 형태입니다. 운영에 사용하기 전 dry-run 출력과
-HTTPS/reverse proxy 설정이 맞는지 반드시 확인하세요.
+Controller가 직접 HTTPS를 제공하려면 먼저 Controller 데이터 디렉터리를 초기화하세요.
+아래 주소를 인증서에 등록한 서버 이름으로 바꾸고, PEM 인증서 체인과 개인 키의 절대 경로를 지정하세요.
+서비스 계정은 두 파일을 읽을 수 있어야 합니다. 먼저 설치될 설정을 확인하세요.
+
+```bash
+fleet controller install-service --data-dir /var/lib/fleet \
+  --host 0.0.0.0 --port 7700 --external-url https://fleet.example.com:7700 \
+  --tls-cert /etc/fleet/tls/fullchain.pem --tls-key /etc/fleet/tls/privkey.pem --dry-run
+```
+
+같은 명령 앞에 `sudo`를 붙이고 끝의 `--dry-run`을 빼면 설치됩니다.
+`sudo fleet controller start-service`로 시작한 뒤 실제 서버 이름으로
+`https://fleet.example.com:7700/admin/`을 여세요. 사설 CA를 쓴다면 Agent 등록 시 공개 CA 인증서를 지정하세요.
+기존 서비스의 설정을 확인하는 방법은 [서비스 설치 안내](docs/service-install.md)에 있습니다.
 
 ## Controller 백업하기
 
@@ -727,6 +833,9 @@ fleet controller restore \
   --input ./fleet-controller.backup.json \
   --dry-run
 ```
+
+미리보기에는 백업을 만든 뒤 Controller에 저장한 작업 출력의 복구 한계가 표시됩니다.
+Agent가 서명된 저장 확인을 검증하고 사본을 지웠다면, 이 백업을 복원해도 그 출력을 되살릴 수 없습니다.
 
 빈 data directory에 복구하려면 다음처럼 실행합니다.
 
@@ -762,13 +871,13 @@ commit한 뒤에만 receipt를 저장합니다. 효과는 이미 commit됐지만
 key/digest만 최대 100건씩 확인해 효과를 반복하지 않고 receipt를 복구합니다. 연결된 Agent가 있으면 단일
 session writer로 전달합니다. 출력 누락,
 손상·미지원 보고, 이미 끝난 Assignment는 성공으로 간주하지 않고 pending 상태로 둡니다. inbox에 저장되기
-전에 연결이 끊기면 Agent가 이 artifact 보고를 재전송할 수 없습니다. Postgres 복구와 직접 실행하는
-one-shot 결과는 별도/미지원 경로입니다.
+전에 연결이 끊기면 Agent가 이 artifact 보고를 재전송할 수 없습니다. Postgres 복구는 미지원입니다.
 G2가 Assignment를 `failed/execution_outcome_unknown`으로 확정한 뒤 같은 Agent의 lifecycle 보고가 도착하면
 Controller는 Assignment·Job·G2 사유를 바꾸지 않고 감사 기록과 inbox 표식만 저장한 뒤 서명된 receipt를 보냅니다.
-receipt는 보고를 저장했다는 뜻이지 작업 성공 증거가 아니며, 이를 확인한 Agent는 뒤에 남은 보고를 계속 재전송할 수 있습니다. 백업 시점 이후
-Controller에서 이미 확인된 보고는 복구되지 않으며, task 실행이 만든 모든 출력 byte를
-Agent가 전부 읽었다는 보장도 아닙니다. Persistent Command와 artifact가 없는 Runbook의 최종 보고에는 Agent journal에 저장한
+receipt는 보고가 저장됐음을 확인합니다. 작업 성공 여부는 최종 결과에서 확인합니다.
+receipt를 확인한 Agent는 뒤에 남은 보고를 계속 재전송할 수 있습니다.
+백업 이후 Controller에 저장된 출력 중 Agent가 receipt를 확인하고 삭제한 사본은 그 백업에서 복구할 수 없습니다.
+Persistent Command와 artifact가 없는 Runbook의 최종 보고에는 Agent journal에 저장한
 stdout/stderr 조각 수와 출력이 잘렸는지가 포함됩니다. Controller는 보고된 조각이 stream별 순서대로
 모두 저장될 때까지 결과를 확정하거나 receipt를 보내지 않으며, 출력이 잘린 작업을 성공으로 처리하지
 않습니다. 이는 Agent가 journal에 저장한 조각의 전달을 확인하는 기능이지, 프로그램 출력 전체를
@@ -829,7 +938,19 @@ Agent 터미널에서 등록, identity, 연결 오류를 확인하세요. Enroll
 Agent를 시작하고 Job과 Audit 화면을 확인하세요. queued 작업을 완료된 것으로 처리하지
 않습니다.
 
+## 개발 중인 OpenBao 템플릿 연결
+
+개발 중인 checkout에서는 Agent 전용 OpenBao 설정을 시작할 때 한 번 읽을 수 있습니다.
+
+```bash
+fleet agent start --data-dir ~/fleet --openbao-config /etc/fleet/openbao.json
+```
+
+설정과 AppRole credential 파일은 해당 계정만 읽도록 `0600` 권한을 주고, 신뢰할 CA를 지정하세요. 파일을 바꾼 뒤에는 Agent를 다시 시작해야 합니다. 비밀값을 쓰는 Runbook은 일반 명령 출력 대신 안전한 단계 요약과 metadata를 보여줍니다. 이번 버전에서는 두 Linux Agent의 승인 실행·provider 장애·값 교체·중단 복구 인수를 통과했습니다. 파일 예제와 설정 순서는 [Runbook 안내](docs/runbooks.md#configure-an-agent-for-openbao)를 참고하세요.
+
 ## 보안 주의사항
+
+Controller와 Agent는 함께 업데이트하세요. 새 작업은 작업 정보와 실행 입력 전체를 서명합니다. 이전 형식의 대기 작업은 기록을 남기고 거절합니다. 여전히 실행이 필요하면 새 Job을 요청하고 승인하세요. 자세한 내용은 [서명 계약](docs/protocol.md#full-context-signing-profile)을 참고하세요.
 
 - Admin token, Enrollment token, private key, backup 파일을 commit하지 마세요.
 - 실제 환경에서는 HTTPS를 사용하세요.
@@ -861,14 +982,27 @@ npm ci --workspace web-admin --force --ignore-scripts
 개발자가 주로 사용하는 검증 명령은 다음과 같습니다.
 
 ```bash
+npm run typecheck --workspace web-admin
 cargo fmt --all --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 npm test --workspace @sponzey/fleet
 npm test --workspace web-admin
-npm run typecheck --workspace web-admin
 npm run build --workspace web-admin
 ```
+
+typecheck 명령은 lock에 고정된 TypeScript로 브라우저와 Node 코드를 모두 검사하고,
+엄격 설정·검사 대상 누락을 확인한 뒤 API 표면을 별도로 검사합니다.
+저장소 루트에서 각 검사를 따로 실행할 수도 있습니다.
+
+```bash
+npm run typecheck:compiler --workspace web-admin
+npm run typecheck:api --workspace web-admin
+```
+
+둘 다 통과해야 합니다. 컴파일러 부재·버전 불일치, 검사 대상 누락, 설정 완화나 타입 오류가 있으면 실패합니다.
+읽기 전용 Admin quality workflow는 PR과 배포의 필수 선행 단계에서 같은 검사를 사용합니다.
+원격 실행 결과와 최종 화면 인수는 [release 검사](docs/release-gate.md)에서 별도로 구분합니다.
 
 전체 release 절차는 [release gate](docs/release-gate.md)를 참고하세요.
 

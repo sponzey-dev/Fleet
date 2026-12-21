@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCatalogJobSubmission } from "../catalog-job.js";
+import { deferred, requiredValue } from "./test-support.js";
+
+/** @typedef {import('../types/catalog.js').CatalogJobApi} JobApi */
+/** @typedef {['detail',...Parameters<JobApi['getCatalogDocumentDetail']>]|['preview',...Parameters<JobApi['previewSelector']>]|['create',...Parameters<JobApi['createCatalogRunbookJob']>]|['job',...Parameters<JobApi['getJob']>]} JobCall */
 
 const commit = "a".repeat(40), checksum = "c".repeat(64);
 const reference = () => ({ sourceId: "source-a", commit, path: "runbooks/safe.yaml", checksum, state: "ready", activeCommit: commit, kind: "runbook", stale: false });
+/** @param {unknown} [selection] */
 const context = (selection = reference()) => ({ route: "runbooks", authenticated: true, selection });
 const detail = () => ({ kind: "runbook", path: "runbooks/safe.yaml", checksum, body: "public Runbook source" });
 const preview = () => ({ matched_count: 2, selected_count: 1, disabled_count: 1, offline_count: 1, warnings: [], agents: [
@@ -13,15 +18,19 @@ const preview = () => ({ matched_count: 2, selected_count: 1, disabled_count: 1,
 const created = () => ({ job_id: "job-a", target_count: 1, assignment_count: 1, status: "pending_approval", approval_request_id: "approval-a" });
 const stored = () => ({ id: "job-a", status: "pending_approval", target_agent_ids: ["offline-a"], catalog_provenance: { source_id: "source-a", commit, path: "runbooks/safe.yaml", checksum } });
 const settle = async () => { for (let i=0;i<30;i++) await Promise.resolve(); };
-const deferred = () => { let resolve; const promise = new Promise(r => { resolve=r; }); return { promise, resolve }; };
+/** @param {{detail?:JobApi['getCatalogDocumentDetail'],preview?:JobApi['previewSelector'],create?:JobApi['createCatalogRunbookJob'],job?:JobApi['getJob'],onChange?:import('../types/catalog.js').CatalogJobOptions['onChange'],onCreated?:(job:Readonly<import('../types/catalog.js').CatalogCreatedView>)=>unknown}} [overrides] */
 function harness(overrides = {}) {
-  const calls=[], events=[], timers=new Map();let timer=0;
+  /** @type {JobCall[]} */ const calls=[];
+  /** @type {Readonly<import('../types/catalog.js').CatalogCreatedView>[]} */ const events=[];
+  /** @type {Map<import('../types/ui-clock.js').TimerHandle,{fn:()=>void,ms:number}>} */ const timers=new Map();let timer=0;
+  /** @type {JobApi} */
   const api={
     getCatalogDocumentDetail(...args) {calls.push(["detail",...args]);return overrides.detail?.(...args) ?? detail();},
     previewSelector(...args) {calls.push(["preview",...args]);return overrides.preview?.(...args) ?? preview();},
     createCatalogRunbookJob(...args) {calls.push(["create",...args]);return overrides.create?.(...args) ?? created();},
     getJob(...args) {calls.push(["job",...args]);return overrides.job?.(...args) ?? stored();},
   };
+  /** @type {import('../types/ui-clock.js').TimerClock} */
   const clock={setTimeout(fn,ms){timers.set(++timer,{fn,ms});return timer;},clearTimeout(id){timers.delete(id);}};
   const owner=createCatalogJobSubmission({api,clock,makeJobId:()=>"job-a",onChange:overrides.onChange,onCreated:job=>{events.push(job);overrides.onCreated?.(job);}});
   owner.setContext(context());owner.setSelector("role=web");
@@ -44,7 +53,7 @@ test("catalog Job accepts known inventory states without changing the reviewed d
   const h=harness({preview:()=>({matched_count:4,selected_count:3,disabled_count:1,offline_count:0,warnings:[],agents})});
   await h.owner.preview();
   assert.equal(h.owner.getSnapshot().phase,"prepared");
-  assert.deepEqual(h.owner.getSnapshot().preview.ids,["agent-pending","agent-busy","agent-degraded"]);
+  assert.deepEqual(requiredValue(h.owner.getSnapshot().preview).ids,["agent-pending","agent-busy","agent-degraded"]);
   assert.equal(h.calls.filter(c=>c[0]==="create").length,0);
   h.owner.dispose();
 });
@@ -83,7 +92,7 @@ test("catalog Job rejects nonactive, stale, wrong-kind and inactive-route select
 test("catalog Job aborts retired document/preview reads and suppresses late body or target selection", async()=>{
   for(const stage of ["detail","preview"]){
     const wait=deferred();const h=harness({[stage]:()=>wait.promise});const pending=h.owner.preview();await settle();
-    const call=h.calls.find(c=>c[0]===stage);const signal=call.at(-1).signal;
+    const call=requiredValue(h.calls.find(c=>c[0]===stage));const signal=(call[0]==="detail"?call[4]:call[2]).signal;
     h.owner.setSelector("role=database");assert(signal.aborted);await pending;
     wait.resolve(stage==="detail"?detail():preview());await settle();
     assert.notEqual(h.owner.getSnapshot().phase,"prepared");assert.equal(h.owner.getSnapshot().body,"");assert.equal(h.timers.size,0);h.owner.dispose();
@@ -114,10 +123,39 @@ test("catalog Job reconciles only matching immutable provenance and target IDs",
 });
 
 test("catalog Job publishes its busy guard before a render callback can request another preview",async()=>{
-  let owner,repeat=false;
-  const h=harness({onChange:view=>{if(view.phase==="reading"&&!repeat){repeat=true;void owner.preview();}}});owner=h.owner;
+  /** @type {ReturnType<typeof createCatalogJobSubmission>|undefined} */ let owner;let repeat=false;
+  const h=harness({onChange:view=>{if(view.phase==="reading"&&!repeat){repeat=true;void requiredValue(owner).preview();}}});owner=h.owner;
   await owner.preview();await settle();
   assert.equal(h.calls.filter(c=>c[0]==="detail").length,1);assert.equal(h.calls.filter(c=>c[0]==="preview").length,1);owner.dispose();
+});
+
+test("a synchronous identity change while publishing submission cannot send the retired review",async()=>{
+  /** @type {ReturnType<typeof createCatalogJobSubmission>|undefined} */ let owner;let changed=false;
+  const h=harness({onChange:view=>{
+    if(view.phase==="submitting"&&!changed){changed=true;requiredValue(owner).setContext({...context(),authGeneration:2});}
+  }});owner=h.owner;
+  try{
+    await owner.preview();owner.setConfirmed(true);await owner.submit();
+    assert.equal(h.calls.filter(c=>c[0]==="create").length,0,"retired review must never POST under the next identity");
+    assert.equal(owner.getSnapshot().jobId,"job-a","keep the stable ID for explicit reconciliation");
+    assert.equal(owner.getSnapshot().canRetry,false);
+    assert.equal(h.timers.size,0);
+  }finally{owner.dispose();}
+});
+
+test("a synchronous identity change also retires review and reconciliation reads before effects start",async()=>{
+  for(const phase of ["reading","checking"]){
+    /** @type {ReturnType<typeof createCatalogJobSubmission>|undefined} */ let owner;let changed=false;
+    const h=harness({create:()=>{throw new Error("unknown outcome");},onChange:view=>{
+      if(view.phase===phase&&!changed){changed=true;requiredValue(owner).setContext({...context(),authGeneration:2});}
+    }});owner=h.owner;
+    try{
+      await owner.preview();
+      if(phase==="checking"){owner.setConfirmed(true);await owner.submit();await owner.reconcile();}
+      assert.equal(h.calls.filter(c=>c[0]===(phase==="reading"?"detail":"job")).length,0,"retired owner must not read under the next identity");
+      assert.equal(h.timers.size,0);
+    }finally{owner.dispose();}
+  }
 });
 
 test("catalog Job keeps a verified creation when its results-view callback fails",async()=>{

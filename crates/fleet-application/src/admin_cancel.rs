@@ -5,6 +5,11 @@ use crate::admin_identity::{
     AdminAccessError, AdminMutationPrincipal, AdminOperation, AdminWriteRead, AuthorizeAdminWrite,
     OrderedAdminOperation,
 };
+use crate::delivery::ControllerPreparedRemediation;
+use crate::{
+    PrepareRemediationExecutionTransition, RemediationExecutionTransition,
+    RemediationJobResultStatus, RemediationRequestRecord,
+};
 use fleet_domain::{
     AgentId, AssignmentStatus, AuditCategory, AuditEvent, AuditTarget, AuditValue, JobId,
     JobStatus, TaskId, aggregate_job_status,
@@ -22,6 +27,7 @@ pub struct CancellationSnapshot {
     pub status: JobStatus,
     pub max_failures: Option<u32>,
     pub assignments: Vec<CancellationAssignment>,
+    pub remediation: Option<RemediationRequestRecord>,
 }
 /// Private construction ensures adapters only apply the use case's selected transitions.
 pub struct PreparedCancellation {
@@ -32,6 +38,7 @@ pub struct PreparedCancellation {
     reason: String,
     occurred_at: SystemTime,
     audit: Option<AuditEvent>,
+    remediation: Option<ControllerPreparedRemediation>,
 }
 impl PreparedCancellation {
     pub fn job_id(&self) -> &JobId {
@@ -54,6 +61,9 @@ impl PreparedCancellation {
     }
     pub fn audit(&self) -> Option<&AuditEvent> {
         self.audit.as_ref()
+    }
+    pub fn remediation(&self) -> Option<&ControllerPreparedRemediation> {
+        self.remediation.as_ref()
     }
     pub fn update_job(&self) -> bool {
         !preserve_terminal_job(self.before)
@@ -143,6 +153,33 @@ impl CancelAdminJob {
                 .into_iter()
                 .filter(|assignment| !assignment.status.is_terminal())
                 .collect::<Vec<_>>();
+            let remediation = if let Some(record) = snapshot.remediation {
+                if assignments.is_empty() {
+                    None
+                } else {
+                    if !assignments
+                        .iter()
+                        .any(|assignment| assignment.agent_id.as_str() == record.agent_id)
+                    {
+                        return Err(AdminAccessError::Conflict);
+                    }
+                    let expected = record.status.clone();
+                    let (updated, audit) = PrepareRemediationExecutionTransition::execute(
+                        record,
+                        job_id.as_str(),
+                        RemediationExecutionTransition::Result(
+                            RemediationJobResultStatus::Canceled,
+                        ),
+                        actor.as_str(),
+                        occurred_at,
+                    )
+                    .map_err(|_| AdminAccessError::Conflict)?
+                    .ok_or(AdminAccessError::Conflict)?;
+                    Some(ControllerPreparedRemediation::new(expected, updated, audit))
+                }
+            } else {
+                None
+            };
             let status = if preserve_terminal_job(snapshot.status) {
                 snapshot.status
             } else {
@@ -176,6 +213,7 @@ impl CancelAdminJob {
                 reason,
                 occurred_at,
                 audit,
+                remediation,
             };
             transaction.apply_cancellation(&prepared)?;
             AuthorizeAdminWrite::execute(

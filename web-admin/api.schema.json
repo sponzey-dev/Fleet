@@ -1,6 +1,7 @@
 {
   "schema_version": "mvp-1",
   "endpoints": [
+    { "name": "getStorageStatus", "method": "GET", "path": "/api/storage" },
     { "name": "getAdminPersonalTokens", "method": "GET", "path": "/api/auth/tokens", "authentication": "cookie" },
     { "name": "revokeAdminPersonalToken", "method": "DELETE", "path": "/api/auth/tokens/{token_id}", "authentication": "cookie" },
     { "name": "changeOwnAdminPassword", "method": "POST", "path": "/api/auth/password", "authentication": "cookie" },

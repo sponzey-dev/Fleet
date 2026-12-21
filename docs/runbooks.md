@@ -235,32 +235,152 @@ The `file.template` primitive uses the same file write path after rendering:
   explicit fixture source supplied by local/test code rather than environment or
   request state,
 - agent runbook execution passes the selected provider as an explicit resolver
-  closure to the runner. Current runtime entrypoints select DisabledSecretProvider;
-  static-provider tests exercise the helper only. The runner does not discover providers itself,
+  closure to the runner. Persistent Agent startup can inject immutable OpenBao bootstrap with
+  `--openbao-config`; the default configuration uses DisabledSecretProvider.
+  The runner does not discover providers itself,
 - `fleet apply` validates runbook structure and primitive planning only. It
   does not resolve `secretRefs`, read provider configuration, or prove that a
   secret-backed template can execute in a running agent context,
 - unsupported Mustache control expressions such as sections, partials, comments,
   unescaped variables, external includes, and loops are rejected,
-- rendered content is passed to the existing `file.copy` atomic write/checksum
-  path,
-- rendered artifact metadata is reported through the agent `task_result`
-  protocol and stored by the controller,
+- public rendered content uses the existing file-copy path; secret-backed content uses a separate
+  private atomic path (default 0600, explicit 0400/0600 only). Parent symlinks, foreign ownership,
+  unsafe writable parents, target symlinks/hardlinks and direct-overwrite fallback are rejected,
+- persistent Agents report rendered metadata through the v2 `task_report`/`final_result`
+  journal and Controller receipt path,
 - the reported artifact SHA-256 can be used as a policy `file.sha256` expected
   value for later drift checks,
 - SecretProvider-backed rendering writes the resolved content to the destination
   file only; artifact metadata is still reported, but artifact `content_bytes`
-  are omitted for secret-backed templates so raw rendered secrets are not sent
+  are omitted for every template in a secret-bearing Runbook so raw rendered secrets are not sent
   to controller artifact body storage by default.
 
-The next confirmed integration is [OpenBao KV v2](../.docs/domains/security/features/SEC-002-openbao-kv-v2.md)
-with Agent-side AppRole authentication. It is not available yet. Its plan includes sensitive
-plan/file protection and durable body-free metadata reporting before actual provider execution;
-body omission alone is not full secret-handling or replay safety.
-The confirmed next-scope policy does not log in to OpenBao for signed dryRun/checkMode or local
-`fleet apply`. Skipped secret templates will use symbolic planning. Actual execution will require
-successful preparation-token revocation before file application; uncertain revocation is preparation
-failure with no host mutation. This remains planned and does not change current runtime behavior.
+Ordinary persistent templates preflight the whole encoded/accounted artifact result within existing
+limits before host effects, then commit admission/start and exact output/final bytes locally.
+Reconnect/restart replays the same artifact ID/body/checksum without reading or applying the file
+again. A crash after a host change but before final commit reports an unknown outcome and never
+reruns automatically. Eligible G2/dispatched-cancel late reports preserve canonical state and publish
+no late artifact. See [report storage](storage.md#ordinary-template-artifact-report-journal).
+The existing `file_copy` capability is reported for the compiled primitive; catalog preflight and
+normal OS path permissions remain in force.
+
+A secret-bearing Runbook stops after a failed or canceled step and retains results from earlier
+applied steps. A file published before a durability error remains reported as installed with
+failed status and body-free metadata; this is not a rollback or a durability-success claim.
+
+Secret-bearing execution preflights the Controller's 256-byte artifact step identity limit.
+An actual empty KV string is valid; a completely empty rendered artifact is rejected before
+host application because the current artifact metadata contract requires a positive size.
+
+The development checkout connects [OpenBao KV v2](../.docs/domains/security/features/SEC-002-openbao-kv-v2.md)
+to the persistent Agent via `fleet agent start --openbao-config /etc/fleet/openbao.json`.
+The private configuration, AppRole credentials and explicit CA are read once at process startup;
+reconnects and Jobs share the immutable bootstrap. Changes require an explicit Agent restart.
+Each newly admitted secret-bearing task authenticates once, resolves/renders within bounded
+memory and deadlines, and confirms token revocation before consuming the apply guard. An owned
+HTTPS fixture verifies actual private-file bytes/mode and body-free journal metadata.
+
+Signed dryRun/checkMode and local `fleet apply` make no provider requests; local apply reads no
+provider configuration. Configured Agent previews validate the local mapping and use symbolic,
+non-executable secret templates. General primitive stdout/stderr are omitted for the whole
+secret-bearing Runbook so a later command cannot echo an applied secret into reports. Safe step
+summaries, failure categories and artifact metadata remain visible. Cancellation is observed
+before subsequent primitive effects and while child commands run; earlier committed files remain.
+
+Scoped acceptance passes with OpenBao 2.7.2 over verified HTTPS and two Linux Agents with
+separate filesystems and AppRoles: approval, exact file bytes/permissions, denied access,
+rotation, provider failures, process death, receipt loss and secret containment. This test
+does not establish compatibility with every OpenBao/Vault
+version or production capacity. Ordinary public-artifact replay is handled separately by RES-003.
+
+### Configure an Agent for OpenBao
+
+Prepare an AppRole for each Agent on your existing OpenBao server. Give it read access to only
+the required KV v2 data paths and permission to update `auth/token/revoke-self`. Use service
+tokens with a finite hard TTL between 35 and 120 seconds; the acceptance fixture uses 60 seconds,
+no default policy and no periodic renewal. Fleet does not provision an OpenBao server or mint
+replacement SecretIDs for you. Do not put a root or administrator token in the Agent credentials.
+
+Keep these files owned by the account that runs the Agent. Configuration and credentials must
+be regular, private `0600` files without symlinks or hardlinks. Use absolute paths in JSON;
+`~` and environment variables are not expanded. The public CA file must be a regular,
+single-link file owned by that account or root, without group/other write permission
+(for example `0600` or `0644`). The hostname and certificate chain are always verified.
+
+Example `/etc/fleet/openbao.json` (replace the server and local paths):
+
+```json
+{
+  "kind": "openbao_kv_v2",
+  "origin": "https://bao.example.com",
+  "auth_mount": "approle",
+  "credential_file": "/etc/fleet/openbao-credential.json",
+  "ca_cert_file": "/etc/fleet/openbao-ca.pem",
+  "bindings": [
+    {
+      "reference": "secret://production/database_password",
+      "mount": "kv",
+      "path": "fleet/web",
+      "field": "password"
+    }
+  ]
+}
+```
+
+`origin` is an HTTPS origin without a path, query, fragment or embedded credentials.
+The binding reads the string field `password` from KV v2 mount `kv`, path `fleet/web`.
+The Agent's mapping and OpenBao's ACL must both permit it. Jobs cannot select another server,
+login role, mount or path. The separate credential file has exactly these two fields;
+replace both placeholder strings with the AppRole credentials delivered by your administrator:
+
+```json
+{"role_id":"REPLACE_WITH_ROLE_ID","secret_id":"REPLACE_WITH_SECRET_ID"}
+```
+
+Start the already-enrolled Agent with the configuration path, or include that argument in its
+existing service command and restart that service explicitly:
+
+```bash
+fleet agent start --data-dir /var/lib/fleet --openbao-config /etc/fleet/openbao.json
+```
+
+Prepare a private destination parent owned by the Agent account before requesting the Runbook.
+Use the usual target review and approval flow; this document contains a reference, not a value:
+
+```yaml
+apiVersion: fleet.sponzey.dev/v1alpha1
+kind: Runbook
+name: application-password
+selector: role=web
+steps:
+  - id: application-config
+    file.template:
+      dest: /var/lib/fleet-app/application.conf
+      content: database_password={{ password }}
+      mode: "0600"
+      secretRefs: password=secret://production/database_password
+```
+
+The file receives the rendered value; Fleet shows step summaries and body-free artifact
+metadata. Its artifact-body download returns 404. All artifact bodies and general primitive
+stdout/stderr are omitted for the whole secret-bearing Runbook, including otherwise public steps.
+An Agent's preparation failure leaves its original file bytes and mode intact. Other Agents'
+successful changes remain visible as partial success. Later host-step failure likewise preserves
+and reports earlier changes; there is no automatic rollback or task rerun.
+
+| Result | Check next |
+| --- | --- |
+| `secret provider authentication failed` | Verify the AppRole/SecretID and its lifetime. After replacing credentials, explicitly restart the Agent before submitting and approving a new Job |
+| `secret reference access denied` | Check the exact local binding and that Agent's KV data-path ACL |
+| `secret value not found` / `secret value is invalid` | Check the field, latest version and deletion state; mapped fields must be strings |
+| `secret preparation deadline exceeded` | Check HTTPS connectivity and provider latency; the task ends as timed out without applying prepared files |
+| `secret preparation token revocation unconfirmed` | Restore revoke-self permission/connectivity. The file is not applied; a remote token may remain until its hard TTL |
+
+Changing a KV value affects the next new Job. Changing configuration, CA or credentials affects
+only a new Agent process. A reconnect does not reload files. `dryRun`, `checkMode` and local
+`fleet apply` do not log in, read values or revoke tokens, so successful validation proves neither
+value existence nor read permission. There is no cross-Job value cache, automatic credential
+refresh, dynamic database lease or automatic file rotation.
 
 Example:
 

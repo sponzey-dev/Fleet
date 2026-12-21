@@ -141,6 +141,7 @@ fn legacy_http_also_rejects_known_session_cookie_and_bearer_ambiguity() {
         .insert_admin_token_hash(&hash_token("fixture-bearer"))
         .unwrap();
     let state = ControllerAppState {
+        storage: None,
         store: Arc::new(Mutex::new(ControllerStore::Sqlite(store))),
         artifact_store: Arc::new(Mutex::new(
             LocalArtifactStore::new(root.path().join("artifacts")).unwrap(),
@@ -149,6 +150,7 @@ fn legacy_http_also_rejects_known_session_cookie_and_bearer_ambiguity() {
         metadata: Arc::new(ControllerRuntimeMetadata::default()),
         sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
         catalog_sync_submitter: None,
+        verification_recovery: None,
         admin_auth: None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -28,11 +28,13 @@ fn snapshot(
     status: String,
     max: Option<i64>,
     assignments: Vec<CancellationAssignment>,
+    remediation: Option<AppRemediationRequestRecord>,
 ) -> Result<CancellationSnapshot, AdminAccessError> {
     Ok(CancellationSnapshot {
         status: JobStatus::parse(&status).ok_or(AdminAccessError::Unavailable)?,
         max_failures: max.map(u32::try_from).transpose().map_err(unavailable)?,
         assignments,
+        remediation,
     })
 }
 
@@ -71,7 +73,11 @@ impl AdminCancellationTransaction for crate::admin_identity::SqliteIdentityTrans
                 assignment(job, task, agent, status)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        snapshot(status, max, assignments).map(Some)
+        let remediation = self
+            .store
+            .find_remediation_request_by_job_id_record(id.as_str())
+            .map_err(unavailable)?;
+        snapshot(status, max, assignments, remediation).map(Some)
     }
     fn apply_cancellation(
         &mut self,
@@ -99,6 +105,19 @@ impl AdminCancellationTransaction for crate::admin_identity::SqliteIdentityTrans
             if changed != 1 {
                 return Err(AdminAccessError::Conflict);
             }
+        }
+        if let Some(remediation) = prepared.remediation() {
+            let record = &remediation.updated;
+            let changed = self.store.connection.execute(
+                "UPDATE remediation_requests SET status=?1,updated_at=?2 WHERE id=?3 AND job_id=?4 AND agent_id=?5 AND status=?6",
+                params![record.status, system_time_to_unix_secs(record.updated_at), record.id, prepared.job_id().as_str(), record.agent_id, remediation.expected_status()],
+            ).map_err(unavailable)?;
+            if changed != 1 {
+                return Err(AdminAccessError::Conflict);
+            }
+            self.store
+                .insert_audit(&remediation.audit)
+                .map_err(unavailable)?;
         }
         if let Some(event) = prepared.audit() {
             self.store.insert_audit(event).map_err(unavailable)?;
@@ -151,20 +170,24 @@ impl AdminCancellationTransaction for crate::admin_identity::PgIdentityTransacti
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        transaction
+        let job = transaction
             .query_opt(
                 "SELECT status,strategy_max_failures FROM jobs WHERE id=$1 FOR UPDATE",
                 &[&id.as_str()],
             )
-            .map_err(unavailable)?
-            .map(|row| {
-                snapshot(
-                    row.try_get(0).map_err(unavailable)?,
-                    row.try_get(1).map_err(unavailable)?,
-                    assignments,
-                )
-            })
-            .transpose()
+            .map_err(unavailable)?;
+        let Some(row) = job else {
+            return Ok(None);
+        };
+        let remediation = transaction.query_opt("SELECT id,policy_id,policy_name,agent_id,runbook_ref,status,approval_required,risk_summary,job_id,origin_drift_report_id,policy_version,created_at,updated_at FROM remediation_requests WHERE job_id=$1 FOR UPDATE", &[&id.as_str()]).map_err(unavailable)?
+            .map(|row| postgres_row_to_remediation_request_record(&row).map_err(unavailable)).transpose()?;
+        snapshot(
+            row.try_get(0).map_err(unavailable)?,
+            row.try_get(1).map_err(unavailable)?,
+            assignments,
+            remediation,
+        )
+        .map(Some)
     }
     fn apply_cancellation(
         &mut self,
@@ -191,6 +214,15 @@ impl AdminCancellationTransaction for crate::admin_identity::PgIdentityTransacti
             if changed != 1 {
                 return Err(AdminAccessError::Conflict);
             }
+        }
+        if let Some(remediation) = prepared.remediation() {
+            let record = &remediation.updated;
+            let changed = transaction.execute("UPDATE remediation_requests SET status=$1,updated_at=$2 WHERE id=$3 AND job_id=$4 AND agent_id=$5 AND status=$6", &[&record.status, &system_time_to_unix_secs(record.updated_at), &record.id, &prepared.job_id().as_str(), &record.agent_id, &remediation.expected_status()]).map_err(unavailable)?;
+            if changed != 1 {
+                return Err(AdminAccessError::Conflict);
+            }
+            postgres_insert_audit_in_transaction(&mut transaction, &remediation.audit)
+                .map_err(unavailable)?;
         }
         if let Some(event) = prepared.audit() {
             postgres_insert_audit_in_transaction(&mut transaction, event).map_err(unavailable)?;

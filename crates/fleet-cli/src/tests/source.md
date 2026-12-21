@@ -1,0 +1,7 @@
+# CLI execution boundary test index
+
+| Path | Kind | Responsibility | Boundary / Side effects |
+| --- | --- | --- | --- |
+| `secret_execution_tests.rs` | Test | Verifies durable start before secret preparation, reservation and metadata bounds, duplicate/reopen exact bytes, full-context signatures for all task kinds, legacy/document/context substitution rejection and provider preparation process-death recovery. | Owned SQLite/TLS-stall fixtures and synthetic keys; an ignored owned HTTPS test checks a private temporary destination, with no operating data changes. |
+| `artifact_execution_tests.rs` | Test | Exercises ordinary template report preflight, durable admission and exact journal boundaries. | Owned private SQLite, temporary host paths and bounded child-process SIGKILL checkpoints; no operating data or external provider. |
+| `storage_execution_tests.rs` | Test | Verifies Command/Runbook/Drift first-effect storage/expiry refusal, delayed journal checks, honest refusal write failure, running-work independence, secret preparation boundaries, actual signed live/completed duplicate and input-conflict handling, nonce reuse after cleanup and exact existing-result ownership. | Owned private SQLite/monitor, synthetic capacity or actual path/threshold observations, bounded write-delay/failure decorators, joined threads and temporary process effects; no real service changes or external provider. |

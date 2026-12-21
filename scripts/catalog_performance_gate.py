@@ -8,8 +8,13 @@ from pathlib import Path
 import platform
 import statistics
 import subprocess
-import sys
 import time
+
+TEST_NAME = (
+    "catalog_application_tests::"
+    "one_thousand_document_sync_keeps_ready_and_checksum_reuse_paths_deterministic"
+)
+SCHEMA_VERSION = 2
 
 
 def load_payload(path: Path, source: str) -> dict:
@@ -23,7 +28,7 @@ def load_payload(path: Path, source: str) -> dict:
 
 
 def validate(payload: dict, source: str) -> None:
-    if payload.get("schema_version") != 1:
+    if payload.get("schema_version") != SCHEMA_VERSION:
         raise SystemExit(f"{source} has unsupported schema_version")
     runner = payload.get("runner")
     runner_fields = ("label", "image_os", "image_version")
@@ -50,27 +55,51 @@ def validate(payload: dict, source: str) -> None:
         raise SystemExit(f"{source} median does not match its samples")
 
 
+def benchmark_executable() -> str:
+    """Resolve the current library test harness without guessing a target path."""
+    output = subprocess.check_output(
+        [
+            "cargo", "test", "--locked", "-p", "fleet-application", "--lib",
+            "--no-run", "--message-format=json",
+        ],
+        text=True,
+        timeout=600,
+    )
+    binaries = [
+        event["executable"]
+        for event in map(json.loads, output.splitlines())
+        if event.get("reason") == "compiler-artifact"
+        and event["target"]["name"] == "fleet_application"
+        and event["profile"]["test"]
+        and event.get("executable")
+    ]
+    if len(binaries) != 1:
+        raise SystemExit("expected exactly one fleet-application test executable")
+    return binaries[0]
+
+
+def sample_ms(executable: str) -> float:
+    """Include harness startup and reject libtest's successful zero-test exit."""
+    started = time.perf_counter_ns()
+    output = subprocess.check_output(
+        [executable, "--exact", TEST_NAME], text=True, timeout=60
+    )
+    elapsed = time.perf_counter_ns() - started
+    if "test result: ok. 1 passed; 0 failed; 0 ignored;" not in output:
+        raise SystemExit("expected exactly one passing catalog benchmark test")
+    return round(elapsed / 1_000_000, 3)
+
+
 def record(args: argparse.Namespace) -> None:
     if "latest" in args.runner_label:
         raise SystemExit(
             "catalog performance record requires an explicit non-latest runner label"
         )
-    command = [
-        "cargo",
-        "test",
-        "-q",
-        "-p",
-        "fleet-application",
-        "one_thousand_document_sync_keeps_ready_and_checksum_reuse_paths_deterministic",
-        "--lib",
-    ]
-    samples = []
-    for _ in range(7):
-        started = time.perf_counter_ns()
-        subprocess.run(command, check=True)
-        samples.append(round((time.perf_counter_ns() - started) / 1_000_000, 3))
+    executable = benchmark_executable()
+    sample_ms(executable)  # Exclude the cold start from the seven warm samples.
+    samples = [sample_ms(executable) for _ in range(7)]
     payload = {
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
         "runner": {
             "label": args.runner_label,
             "image_os": os.environ.get("ImageOS", platform.system()),

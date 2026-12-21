@@ -5,13 +5,36 @@ import { createApiClient } from "../api-client.js";
 import { renderJobOutput } from "../app.js";
 import { createJobOutputReader, OUTPUT_WINDOW_BYTES } from "../job-output-reader.js";
 
+/** @typedef {{agent_id:string,stream:string,sequence:string|number,data:string}} MeasurementRow */
+/** @param {string} text */
 const bytes = (text) => Buffer.byteLength(text, "utf8");
+/** @param {string} text */
 const digest = (text) => createHash("sha256").update(text).digest("hex");
+
+/** @param {unknown} value @returns {value is Record<string,unknown>} */
+function isRecord(value){return value!==null&&typeof value==="object"&&!Array.isArray(value);}
+/** @param {unknown} value @returns {value is MeasurementRow} */
+function isRow(value){return isRecord(value)&&typeof value.agent_id==="string"&&typeof value.stream==="string"&&typeof value.data==="string"
+  &&((typeof value.sequence==="string"&&/^\d+$/.test(value.sequence))||(typeof value.sequence==="number"&&Number.isSafeInteger(value.sequence)&&value.sequence>=0));}
+/** @param {unknown} value @returns {MeasurementRow[]} */
+function fullOutput(value){
+  if(!Array.isArray(value)||!value.every(isRow))throw new Error("Measurement full output requires canonical rows.");
+  return value;
+}
+/** @param {unknown} value @returns {value is import('../job-output-reader.js').StoredFragment} */
+function isFragment(value){return isRecord(value)&&typeof value.chunk_key==="string"&&typeof value.sequence==="string"
+  &&typeof value.offset_bytes==="string"&&/^\d+$/.test(value.offset_bytes)&&typeof value.total_bytes==="string"&&/^\d+$/.test(value.total_bytes)&&typeof value.chunk_complete==="boolean"&&isRow(value);}
+/** @param {unknown} value @returns {import('../job-output-reader.js').StoredFragment[]} */
+function pageFragments(value){
+  if(!isRecord(value)||!Array.isArray(value.items)||!value.items.every(isFragment))throw new Error("Measurement page fragment metadata is invalid.");
+  return value.items;
+}
 
 /**
  * Runs both reads at the same scheduled observations of an existing harmless Job.
  * Credentials stay in the caller's memory. Results contain counts/digests, never output or cursors.
  * Formatting timings measure JavaScript text construction, not browser paint or a Fleet-wide SLA.
+ * @param {{origin:string,tokenProvider:()=>string,jobId:string,scheduleMs:readonly number[],signal?:AbortSignal}} options
  */
 export async function measureOutputReadCosts({ origin, tokenProvider, jobId, scheduleMs, signal }) {
   const base = new URL(origin);
@@ -24,7 +47,7 @@ export async function measureOutputReadCosts({ origin, tokenProvider, jobId, sch
   }
   const costs = { full: { requests: 0, bodyBytes: 0, textMs: 0 }, page: { requests: 0, bodyBytes: 0, consumeMs: 0 } };
   const lifetime = AbortSignal.any([AbortSignal.timeout(180000), ...(signal ? [signal] : [])]);
-  const rows = new Map();
+  /** @type {Map<string,MeasurementRow>} */ const rows = new Map();
   let corpusBytes = 0;
   let pageNetworkMs = 0;
   const client = createApiClient({ tokenProvider, fetchImpl: async (path, options) => {
@@ -36,11 +59,10 @@ export async function measureOutputReadCosts({ origin, tokenProvider, jobId, sch
     if (!response.ok) throw new Error(`Measurement HTTP ${response.status}.`);
     const kind = path.includes("/output-page?") ? "page" : path.endsWith("/output") ? "full" : null;
     if (kind) { costs[kind].requests++; costs[kind].bodyBytes += bytes(body); }
-    const value = JSON.parse(body);
+    /** @type {unknown} */ const value = JSON.parse(body);
     if (kind === "page") {
       pageNetworkMs += performance.now() - started;
-      for (const fragment of value.items) {
-        if (typeof fragment.chunk_key !== "string") throw new Error("Measurement requires a canonical chunk key.");
+      for (const fragment of pageFragments(value)) {
         let row = rows.get(fragment.chunk_key);
         if (!row) {
           row = { agent_id: fragment.agent_id, stream: fragment.stream, sequence: fragment.sequence, data: "" };
@@ -58,17 +80,18 @@ export async function measureOutputReadCosts({ origin, tokenProvider, jobId, sch
   reader.reset(jobId);
   const started = performance.now();
   const samples = [];
-  let finalFull = [];
+  /** @type {MeasurementRow[]} */ let finalFull = [];
   try {
     for (const scheduledMs of scheduleMs) {
       await delay(Math.max(0, scheduledMs - (performance.now() - started)), undefined, { signal: lifetime });
       const observedMs = performance.now() - started;
       const [full, page] = await Promise.all([
         client.getJobOutput(jobId).then((chunks) => {
+          const rows=fullOutput(chunks);
           const at = performance.now();
-          const text = renderJobOutput(chunks, { jobId });
+          const text = renderJobOutput(rows, { jobId });
           costs.full.textMs += performance.now() - at;
-          return { chunks, textBytes: bytes(text) };
+          return { chunks:rows, textBytes: bytes(text) };
         }),
         (async () => {
           const at = performance.now(), network = pageNetworkMs;
@@ -84,6 +107,7 @@ export async function measureOutputReadCosts({ origin, tokenProvider, jobId, sch
         pageWindowBytes: bytes(page.text), pageWindowFragments: page.fragments.length, trimmed: page.trimmed,
         history: page.history, pageStatus: page.jobStatus, caughtUp: page.caughtUp });
     }
+    /** @param {readonly MeasurementRow[]} values */
     const canonical = (values) => values.map((row) => ({
       agent: row.agent_id, stream: row.stream, sequence: String(row.sequence), bytes: bytes(row.data), sha256: digest(row.data),
     })).sort((a, b) => a.agent.localeCompare(b.agent) || a.stream.localeCompare(b.stream)

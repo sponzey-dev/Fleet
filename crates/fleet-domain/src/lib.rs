@@ -13,8 +13,11 @@ pub mod job;
 pub mod policy;
 pub mod runbook;
 pub mod secret;
+pub mod secret_preparation;
 pub mod selector;
 pub mod signing;
+pub mod storage_pressure;
+pub mod task_signing;
 
 pub use admin_account::*;
 pub use admin_credential::*;
@@ -31,6 +34,7 @@ pub use runbook::*;
 pub use secret::*;
 pub use selector::*;
 pub use signing::*;
+pub use task_signing::*;
 
 pub const DOMAIN_LAYER: &str = "fleet-domain";
 

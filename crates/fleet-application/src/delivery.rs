@@ -2,13 +2,15 @@
 //! SQL, filesystem, or clock I/O. Implementations must commit reports before
 //! returning success and must never treat a socket write as permission to delete one.
 
+use crate::storage_admission::{NewWorkStorageCheck, StorageAdmissionError};
 use crate::{
     ArtifactStoreRecord, JobOutputStream, PersistVerifiedDriftProposalInput,
     RemediationRequestRecord,
 };
 use fleet_domain::delivery::{
-    ExecutionRecord, JournalCapacity, ReportClass, ReportDigest, ReportKey,
+    ExecutionRecord, JournalCapacity, JournalUsage, ReportClass, ReportDigest, ReportKey,
 };
+use fleet_domain::secret_preparation::SensitiveFileCleanupParent;
 use fleet_domain::{
     AssignmentStatus, AuditEvent, DriftReport, DriftReportProvenance, RenderedArtifactMetadata,
 };
@@ -237,7 +239,8 @@ impl Debug for ControllerInboxOutputEffect {
 pub enum InboxEffectOutcome {
     Committed(ReportDigest),
     /// A matching late report was durably dispositioned after G2 recovery or
-    /// cancellation of a dispatched Assignment. Its canonical terminal state,
+    /// cancellation of a dispatched Assignment, or an earlier exact-owner final
+    /// effect commit (ACK/Started only). Its canonical terminal state,
     /// reason and Job aggregate remain unchanged; this is not execution success.
     LateDispositionCommitted(ReportDigest),
     AlreadyCommitted(ReportDigest),
@@ -552,6 +555,8 @@ pub struct ControllerInboxTaskRejectedEffect {
     pub reason_code: String,
     pub reason: String,
     pub occurred_at: std::time::SystemTime,
+    pub remediation: Option<RemediationRequestRecord>,
+    pub remediation_audit: Option<AuditEvent>,
 }
 
 impl ControllerInboxTaskRejectedEffect {
@@ -568,7 +573,20 @@ impl ControllerInboxTaskRejectedEffect {
             reason_code,
             reason,
             occurred_at,
+            remediation: None,
+            remediation_audit: None,
         }
+    }
+
+    pub fn with_remediation_transition(
+        mut self,
+        transition: Option<(RemediationRequestRecord, AuditEvent)>,
+    ) -> Self {
+        if let Some((remediation, audit)) = transition {
+            self.remediation = Some(remediation);
+            self.remediation_audit = Some(audit);
+        }
+        self
     }
 
     pub fn encoded_report(&self) -> &[u8] {
@@ -584,6 +602,7 @@ impl Debug for ControllerInboxTaskRejectedEffect {
             .field("reason_code", &self.reason_code)
             .field("reason", &"[redacted]")
             .field("occurred_at", &self.occurred_at)
+            .field("has_remediation", &self.remediation.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -608,9 +627,10 @@ impl CommitControllerInboxTaskRejected {
     }
 }
 
-/// Parsed correlated verification evidence and the exact bytes already staged.
+/// Parsed drift evidence and the exact bytes already staged.
 /// The Controller must derive provenance from its stored Job/Assignment, never
-/// from an Agent-supplied field. Storage rechecks that binding transactionally.
+/// from an Agent-supplied field. Storage rechecks that binding transactionally,
+/// including whether an observation without provenance belongs to a raw-policy Job.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControllerInboxEvidenceEffect {
     pub key: ReportKey,
@@ -623,7 +643,7 @@ pub struct ControllerInboxEvidenceEffect {
 }
 
 impl ControllerInboxEvidenceEffect {
-    /// Creates a verified-provenance evidence effect for an exact staged report body.
+    /// Creates a drift observation effect for an exact staged report body.
     pub fn new(
         key: ReportKey,
         encoded_report: Vec<u8>,
@@ -873,6 +893,34 @@ impl CommitControllerInboxFinal {
     }
 }
 
+/// Defers bounded local artifact I/O until the canonical final-effect transaction
+/// has rechecked owner, task kind, output prefix and terminal state. The callback
+/// is never invoked for an already committed report or any terminal disposition.
+/// It must perform only local immutable body puts, never network I/O or a nested
+/// repository write. A returned error rolls back DB effects, retaining the inbox.
+pub trait ControllerInboxArtifactFinalRepository: ControllerInboxFinalRepository {
+    fn commit_final_effect_with_artifact_preparation(
+        &mut self,
+        effect: &ControllerInboxFinalEffect,
+        metadata: &[RenderedArtifactMetadata],
+        prepare: &mut dyn FnMut() -> Result<Vec<ControllerPreparedArtifact>, Self::Error>,
+    ) -> Result<InboxEffectOutcome, Self::Error>;
+}
+
+pub struct CommitControllerInboxArtifactFinal;
+impl CommitControllerInboxArtifactFinal {
+    /// Metadata is already validated against the decoded report. The repository
+    /// verifies that preparation returns exactly this plan before committing it.
+    pub fn execute<R: ControllerInboxArtifactFinalRepository>(
+        repository: &mut R,
+        effect: &ControllerInboxFinalEffect,
+        metadata: &[RenderedArtifactMetadata],
+        prepare: &mut dyn FnMut() -> Result<Vec<ControllerPreparedArtifact>, R::Error>,
+    ) -> Result<InboxEffectOutcome, R::Error> {
+        repository.commit_final_effect_with_artifact_preparation(effect, metadata, prepare)
+    }
+}
+
 /// Immutable transport bytes; Debug deliberately omits the body and identifiers.
 #[derive(Clone, PartialEq, Eq)]
 pub struct JournalReport {
@@ -940,14 +988,92 @@ pub enum ExecutionAdmission {
 /// Only New followed by a successful start-intent commit permits host effects.
 /// Reconnection does not recover a live execution; only process bootstrap does.
 pub trait AgentExecutionRepository {
+    /// Reads at most one exact, identity-bound retained execution, including a
+    /// committed result until final-receipt cleanup. No report body or new authority.
+    fn find_execution(
+        &self,
+        final_report_key: &ReportKey,
+    ) -> Result<Option<ExecutionRecord>, JournalError>;
+
+    /// Exact existing owners return AlreadyRecorded without a new-work check.
+    /// New insertion and final commit both check retained evidence after lock
+    /// acquisition. The check performs no I/O and never grants execution authority.
+    fn admit_new_execution(
+        &mut self,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<ExecutionAdmission, JournalError>;
+
+    /// Requires the live caller's New admission. Rechecks before the durable
+    /// start transition and commit; host effects still require a final local check.
+    fn start_new_execution(
+        &mut self,
+        final_report_key: &ReportKey,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<(), JournalError>;
+
     fn admit_execution(
         &mut self,
         record: &ExecutionRecord,
         capacity: JournalCapacity,
     ) -> Result<ExecutionAdmission, JournalError>;
+    /// Checks the known non-final report floor atomically with new admission.
+    /// Older adapters must reject this operation rather than silently omit the check.
+    fn admit_execution_with_report_floor(
+        &mut self,
+        _record: &ExecutionRecord,
+        _capacity: JournalCapacity,
+        _known_non_final: JournalUsage,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        Err(JournalError::UnsupportedVersion)
+    }
     fn start_execution(&mut self, final_report_key: &ReportKey) -> Result<(), JournalError>;
     /// At most one record; ResultCommitted records are replayed as reports only.
     fn interrupted_execution(&self) -> Result<Option<ExecutionRecord>, JournalError>;
+    /// Must commit before private staging. Older adapters fail closed; there is no success fallback.
+    fn register_sensitive_file_parent(
+        &mut self,
+        _parent: &SensitiveFileCleanupParent,
+    ) -> Result<(), JournalError> {
+        Err(JournalError::UnsupportedVersion)
+    }
+    /// Returns at most the Domain parent limit, rejecting corrupt/over-limit metadata.
+    fn pending_sensitive_file_parents(
+        &self,
+    ) -> Result<Vec<SensitiveFileCleanupParent>, JournalError> {
+        Err(JournalError::UnsupportedVersion)
+    }
+    /// Only after cleanup is confirmed; failure must not erase an observed host-file effect.
+    fn confirm_sensitive_file_cleanup(
+        &mut self,
+        _parent: &SensitiveFileCleanupParent,
+    ) -> Result<bool, JournalError> {
+        Err(JournalError::UnsupportedVersion)
+    }
+}
+
+pub struct RegisterSensitiveFileParent;
+impl RegisterSensitiveFileParent {
+    /// The newly admitted task owner records a non-secret parent before private staging.
+    pub fn execute(
+        repository: &mut impl AgentExecutionRepository,
+        parent: &SensitiveFileCleanupParent,
+    ) -> Result<(), JournalError> {
+        repository.register_sensitive_file_parent(parent)
+    }
+}
+
+pub struct ConfirmSensitiveFileCleanup;
+impl ConfirmSensitiveFileCleanup {
+    /// Confirmed filesystem cleanup removes only its metadata, never reports or execution authority.
+    pub fn execute(
+        repository: &mut impl AgentExecutionRepository,
+        parent: &SensitiveFileCleanupParent,
+    ) -> Result<bool, JournalError> {
+        repository.confirm_sensitive_file_cleanup(parent)
+    }
 }
 
 pub struct AdmitAgentExecution;
@@ -963,6 +1089,19 @@ impl AdmitAgentExecution {
     }
 }
 
+pub struct AdmitAgentExecutionWithReportFloor;
+impl AdmitAgentExecutionWithReportFloor {
+    /// Signature/nonce verification and the live task owner remain prerequisites.
+    pub fn execute(
+        repository: &mut impl AgentExecutionRepository,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        repository.admit_execution_with_report_floor(record, capacity, known_non_final)
+    }
+}
+
 pub struct StartAgentExecution;
 
 impl StartAgentExecution {
@@ -975,9 +1114,55 @@ impl StartAgentExecution {
     }
 }
 
+pub struct AdmitNewAgentExecution;
+impl AdmitNewAgentExecution {
+    /// Logical quota, owner identity and retained physical evidence share the
+    /// adapter's atomic admission boundary. A consumed nonce stays consumed.
+    pub fn execute(
+        repository: &mut impl AgentExecutionRepository,
+        record: &ExecutionRecord,
+        capacity: JournalCapacity,
+        known_non_final: JournalUsage,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<ExecutionAdmission, JournalError> {
+        repository.admit_new_execution(record, capacity, known_non_final, storage)
+    }
+}
+
+pub struct FindAgentExecution;
+impl FindAgentExecution {
+    /// Existing durable ownership is consulted before a redelivery can produce
+    /// a new rejection. Lookup failure is not evidence that no record exists.
+    pub fn execute(
+        repository: &impl AgentExecutionRepository,
+        key: &ReportKey,
+    ) -> Result<Option<ExecutionRecord>, JournalError> {
+        repository.find_execution(key)
+    }
+}
+
+pub struct StartNewAgentExecution;
+impl StartNewAgentExecution {
+    /// The existing New admission/live-owner requirement is not a retry permit.
+    pub fn execute(
+        repository: &mut impl AgentExecutionRepository,
+        key: &ReportKey,
+        storage: &dyn NewWorkStorageCheck,
+    ) -> Result<(), JournalError> {
+        repository.start_new_execution(key, storage)
+    }
+}
+
 /// Atomic persistence operations owned by the reporting use cases.
 /// Implementations bind to one controller/agent identity for their entire life.
 pub trait AgentReportRepository {
+    /// Reads exact logical report/execution accounting through the existing owner.
+    /// Implementations bound the inspected rows and never read report bodies or
+    /// change retention. An unavailable adapter must not return fabricated zeros.
+    fn logical_usage(&self) -> Result<JournalUsage, JournalError> {
+        Err(JournalError::Unavailable)
+    }
+
     /// Same key/body/class is a no-op even at capacity. Different contents conflict.
     /// Capacity checking and insertion must be in the same durable transaction.
     fn append(
@@ -1026,6 +1211,8 @@ impl ConfirmAgentReport {
 /// Deliberately excludes raw DB errors, paths, report bodies, and credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalError {
+    /// Classified new admission/start refusal, distinct from a failed write.
+    StoragePressure(StorageAdmissionError),
     InvalidReport,
     IdentityMismatch,
     Conflict,
@@ -1045,6 +1232,7 @@ pub enum JournalError {
 impl Display for JournalError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::StoragePressure(error) => return Display::fmt(error, f),
             Self::InvalidReport => "invalid journal report",
             Self::IdentityMismatch => "journal identity mismatch",
             Self::Conflict => "journal report conflict",

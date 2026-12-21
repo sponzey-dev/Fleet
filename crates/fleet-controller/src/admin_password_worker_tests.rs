@@ -54,6 +54,7 @@ impl HttpIdentityFixture {
             AgentSessionRegistry, ControllerAppState, ControllerIdentity, ControllerRuntimeMetadata,
         };
         ControllerAppState {
+            storage: None,
             store: self.store.clone(),
             artifact_store: Arc::new(Mutex::new(
                 fleet_store::LocalArtifactStore::new(self.root.path().join("artifacts")).unwrap(),
@@ -65,6 +66,7 @@ impl HttpIdentityFixture {
             }),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: Some(Arc::new(AdminHttpRuntime::with_client(
                 self.settings,
                 Some(CookiePolicy::parse(Some("http://127.0.0.1:7700")).unwrap()),

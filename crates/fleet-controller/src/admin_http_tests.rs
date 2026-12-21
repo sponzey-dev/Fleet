@@ -403,6 +403,13 @@ impl Server {
     }
 
     fn with_tls(tls: bool) -> Self {
+        Self::with_storage(tls, Default::default())
+    }
+
+    fn with_storage(
+        tls: bool,
+        storage_protection: fleet_application::storage_observation::StorageProtectionSettings,
+    ) -> Self {
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -498,6 +505,7 @@ impl Server {
         };
         let origin = format!("{}://127.0.0.1:{port}", if tls { "https" } else { "http" });
         let config = ControllerServerConfig {
+            storage_protection,
             host: "127.0.0.1".to_owned(),
             port,
             external_url: Some(origin.clone()),
@@ -866,6 +874,7 @@ fn personal_controller_requires_bootstrap_origin_without_changing_identity_or_ho
     let key = fs::read(&key_path).unwrap();
     drop(before);
     let config = ControllerServerConfig {
+        storage_protection: Default::default(),
         host: "127.0.0.1".to_owned(),
         port: 0,
         external_url: None,

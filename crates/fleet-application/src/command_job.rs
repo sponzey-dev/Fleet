@@ -6,6 +6,7 @@ use crate::admin_identity::{
     AdminAccessError, AdminMutationPrincipal, AdminOperation, AdminWriteRead, AuthorizeAdminWrite,
     OrderedAdminOperation,
 };
+use crate::storage_admission::{NewWorkStorageCheck, StorageAdmissionError};
 use std::convert::Infallible;
 
 /// Immutable selector/strategy origin accompanying one canonical Job creation.
@@ -140,6 +141,7 @@ impl PreparedCommandJob {
 #[derive(Debug)]
 pub enum AdminJobCommitError<E> {
     Authorization(AdminAccessError),
+    Storage(StorageAdmissionError),
     DuplicateJob,
     Repository(E),
 }
@@ -148,6 +150,7 @@ impl<E> Display for AdminJobCommitError<E> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Authorization(_) => "job authorization rejected",
+            Self::Storage(_) => "job rejected by storage protection",
             Self::DuplicateJob => "job already exists",
             Self::Repository(_) => "job persistence unavailable",
         })
@@ -160,6 +163,9 @@ pub type AdminCommandCommitError<E> = AdminJobCommitError<E>;
 
 /// No sequential fallback: authority and every supplied Job/assignment/approval/audit/
 /// selector/strategy effect must commit or roll back together. Never dispatch here.
+/// After current authority succeeds, implementations must invoke the retained,
+/// no-I/O storage check before effects and again immediately before commit. A
+/// storage rejection rolls back every effect and cannot replace an auth error.
 pub trait AdminCommandJobRepository {
     type Error;
     fn commit_admin_command_job(
@@ -168,6 +174,7 @@ pub trait AdminCommandJobRepository {
         operation: &dyn AdminOperation,
         creation: &PreparedCommandJob,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<(), AdminCommandCommitError<Self::Error>>;
 }
 
@@ -194,6 +201,8 @@ pub struct CreateAuthorizedCommandJob;
 impl CreateAuthorizedCommandJob {
     /// Prepares signatures outside the transaction and derives every human audit actor
     /// from the authenticated principal. Only the repository's canonical guard authorizes commit.
+    /// The required storage port rechecks local capacity evidence; it grants no
+    /// human/task authority and performs no observation I/O inside the transaction.
     pub fn execute<R: AdminCommandJobRepository, S: TaskEnvelopeSigner>(
         repository: &mut R,
         principal: &AdminMutationPrincipal,
@@ -201,6 +210,7 @@ impl CreateAuthorizedCommandJob {
         signer: &mut S,
         mut input: CreateCommandJobInput,
         metadata: &CommandCreationMetadata,
+        storage: &dyn NewWorkStorageCheck,
     ) -> Result<CreateCommandJobOutput, CreateAuthorizedCommandJobError<R::Error, S::Error>> {
         let ordered = OrderedAdminOperation::new(operation);
         let operation: &dyn AdminOperation = &ordered;
@@ -214,7 +224,7 @@ impl CreateAuthorizedCommandJob {
             .checked_now()
             .map_err(CreateAuthorizedCommandJobError::Operation)?;
         repository
-            .commit_admin_command_job(principal, operation, &prepared, metadata)
+            .commit_admin_command_job(principal, operation, &prepared, metadata, storage)
             .map_err(CreateAuthorizedCommandJobError::Commit)?;
         Ok(prepared.into_output())
     }
@@ -313,22 +323,30 @@ pub(super) fn prepare_parts<R, A, S: TaskEnvelopeSigner>(
 
     let mut envelopes = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
-        let payload_hash = command_payload_hash(&task, target, index);
-        let signature = signer
-            .sign(&payload_hash)
-            .map_err(CreateCommandJobError::Sign)?;
-        envelopes.push(TaskEnvelope {
+        let mut envelope = TaskEnvelope {
             job_id: JobId::new(input.job_id.clone()).map_err(CreateCommandJobError::Domain)?,
             task_id: TaskId::new(format!("{}-task-{index}", input.job_id))
                 .map_err(CreateCommandJobError::Domain)?,
             target_agent_id: target.agent_id.clone(),
-            issued_at: input.issued_at,
-            expires_at: TaskExpiry::new(input.expires_at),
+            issued_at: canonical_task_envelope_time(input.issued_at)
+                .map_err(CreateCommandJobError::Domain)?,
+            expires_at: TaskExpiry::new(
+                canonical_task_envelope_time(input.expires_at)
+                    .map_err(CreateCommandJobError::Domain)?,
+            ),
             nonce: TaskNonce::new(format!("{}-{index}", input.nonce_prefix))
                 .map_err(CreateCommandJobError::Domain)?,
-            payload_hash,
-            signature: Some(TaskSignature::new(signature).map_err(CreateCommandJobError::Domain)?),
-        });
+            payload_hash: String::new(),
+            signature: None,
+        };
+        envelope.payload_hash = fleet_domain::task_signing_payload(&envelope, (&task).into())
+            .map_err(CreateCommandJobError::Domain)?;
+        let signature = signer
+            .sign(&envelope.payload_hash)
+            .map_err(CreateCommandJobError::Sign)?;
+        envelope.signature =
+            Some(TaskSignature::new(signature).map_err(CreateCommandJobError::Domain)?);
+        envelopes.push(envelope);
     }
 
     Ok(CommandJobParts {

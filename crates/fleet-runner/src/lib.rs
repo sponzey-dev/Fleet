@@ -1,5 +1,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_stream;
+pub mod sensitive_file;
+
+#[cfg(test)]
+mod secret_plan_tests;
 
 use fleet_domain::{
     AgentId, ControllerSigningTrustBundle, ControllerSigningTrustVerification,
@@ -26,6 +30,7 @@ use std::sync::mpsc;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -117,7 +122,15 @@ impl From<std::io::Error> for RunnerError {
 
 impl From<PrimitiveError> for RunnerError {
     fn from(value: PrimitiveError) -> Self {
-        Self::Primitive(value.to_string())
+        match value {
+            PrimitiveError::SecretPreparation(
+                fleet_domain::secret_preparation::SecretPreparationFailure::Cancelled,
+            ) => Self::Canceled,
+            PrimitiveError::SecretPreparation(
+                fleet_domain::secret_preparation::SecretPreparationFailure::DeadlineExceeded,
+            ) => Self::Timeout,
+            other => Self::Primitive(other.to_string()),
+        }
     }
 }
 
@@ -389,6 +402,8 @@ pub enum RunbookExecutionAction {
     PackagePresent(PackagePresentSpec),
     ServiceApply(ServiceApplySpec),
     FileCopy(FileCopySpec),
+    /// Unresolved template with no material; only inspection modes may consume it.
+    SecretTemplatePreview,
     PortCheck(PortCheckSpec),
     ProcessCheck(ProcessCheckSpec),
     Snapshot(SnapshotSpec),
@@ -503,12 +518,16 @@ pub enum PrimitiveError {
     ParentDirectoryMissing(String),
     PermissionDenied(String),
     TemplateRender(String),
+    SensitiveFile(sensitive_file::SensitiveFileError),
+    SecretPreparation(fleet_domain::secret_preparation::SecretPreparationFailure),
     Io(String),
 }
 
 impl Display for PrimitiveError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::SecretPreparation(failure) => Display::fmt(failure, formatter),
+            Self::SensitiveFile(error) => Display::fmt(error, formatter),
             Self::EmptyName => write!(formatter, "primitive name cannot be empty"),
             Self::UnsupportedPackageManager => write!(formatter, "unsupported package manager"),
             Self::UnsafeServiceName(name) => write!(formatter, "unsafe service name: {name}"),
@@ -695,6 +714,7 @@ pub fn systemd_service_enable_command(
     })
 }
 
+/// Builds an execution plan; signed preview flags never resolve secret references.
 pub fn build_runbook_execution_plan(
     runbook: &Runbook,
     package_manager: LinuxPackageManager,
@@ -702,34 +722,118 @@ pub fn build_runbook_execution_plan(
     build_runbook_execution_plan_internal(
         runbook,
         package_manager,
+        runbook.dry_run || runbook.check_mode,
         None::<
             fn(
                 &fleet_domain::SecretRef,
-            ) -> Result<String, fleet_domain::TemplateSecretResolutionFailure>,
+            ) -> Result<&'static str, fleet_domain::TemplateSecretResolutionFailure>,
         >,
     )
 }
 
+/// Performs local syntax/primitive validation without provider or credential access.
+/// The returned symbolic plan cannot authorize ordinary execution.
+pub fn build_runbook_validation_plan(
+    runbook: &Runbook,
+    package_manager: LinuxPackageManager,
+) -> Result<RunbookExecutionPlan, PrimitiveError> {
+    build_runbook_execution_plan_internal(
+        runbook,
+        package_manager,
+        true,
+        None::<
+            fn(
+                &fleet_domain::SecretRef,
+            ) -> Result<&'static str, fleet_domain::TemplateSecretResolutionFailure>,
+        >,
+    )
+}
+
+/// Compatibility seam for owned resolvers; resolved material is scoped and wiped.
+/// Actual Agent preparation should use the borrowed, already-resolved builder.
 pub fn build_runbook_execution_plan_with_secret_resolver(
+    runbook: &Runbook,
+    package_manager: LinuxPackageManager,
+    mut resolve_secret: impl FnMut(
+        &fleet_domain::SecretRef,
+    ) -> Result<String, fleet_domain::TemplateSecretResolutionFailure>,
+) -> Result<RunbookExecutionPlan, PrimitiveError> {
+    if runbook.dry_run || runbook.check_mode {
+        return build_runbook_validation_plan(runbook, package_manager);
+    }
+    let mut values = BTreeMap::new();
+    for task in &runbook.tasks {
+        if let RunbookTask::FileTemplate(template) = task {
+            fleet_domain::validate_template_content(&template.content, &template.variables)
+                .map_err(|error| PrimitiveError::TemplateRender(error.to_string()))?;
+            for (key, variable) in &template.variables {
+                if let fleet_domain::TemplateVariableValue::SecretRef(reference) = variable {
+                    if values.contains_key(reference.as_str()) {
+                        continue;
+                    }
+                    if values.len() >= fleet_domain::secret_preparation::SECRET_MAX_REFS {
+                        return Err(PrimitiveError::TemplateRender(
+                            "secret reference limit exceeded".to_owned(),
+                        ));
+                    }
+                    let value = Zeroizing::new(resolve_secret(reference).map_err(|reason| {
+                        PrimitiveError::TemplateRender(
+                            fleet_domain::TemplateRenderError::SecretRefResolutionFailed {
+                                key: key.clone(),
+                                reason,
+                            }
+                            .to_string(),
+                        )
+                    })?);
+                    if value.len() > fleet_domain::secret_preparation::SECRET_MAX_VALUE_BYTES {
+                        return Err(PrimitiveError::TemplateRender(
+                            "secret value limit exceeded".to_owned(),
+                        ));
+                    }
+                    values.insert(reference.as_str().to_owned(), value);
+                }
+            }
+        }
+    }
+    build_runbook_execution_plan_with_resolved_secrets(runbook, package_manager, |reference| {
+        values
+            .get(reference.as_str())
+            .map(|value| value.as_str())
+            .ok_or(fleet_domain::TemplateSecretResolutionFailure::NotFound)
+    })
+}
+
+/// Renders into bounded, wipe-on-drop plan material from borrowed preparation values.
+/// This function performs no provider I/O and publishes no host effects.
+pub fn build_runbook_execution_plan_with_resolved_secrets<'secret>(
     runbook: &Runbook,
     package_manager: LinuxPackageManager,
     resolve_secret: impl FnMut(
         &fleet_domain::SecretRef,
-    ) -> Result<String, fleet_domain::TemplateSecretResolutionFailure>,
+    )
+        -> Result<&'secret str, fleet_domain::TemplateSecretResolutionFailure>,
 ) -> Result<RunbookExecutionPlan, PrimitiveError> {
-    build_runbook_execution_plan_internal(runbook, package_manager, Some(resolve_secret))
+    build_runbook_execution_plan_internal(
+        runbook,
+        package_manager,
+        runbook.dry_run || runbook.check_mode,
+        Some(resolve_secret),
+    )
 }
 
-fn build_runbook_execution_plan_internal<F>(
+fn build_runbook_execution_plan_internal<'secret, F>(
     runbook: &Runbook,
     package_manager: LinuxPackageManager,
+    preview: bool,
     mut resolve_secret: Option<F>,
 ) -> Result<RunbookExecutionPlan, PrimitiveError>
 where
     F: FnMut(
         &fleet_domain::SecretRef,
-    ) -> Result<String, fleet_domain::TemplateSecretResolutionFailure>,
+    ) -> Result<&'secret str, fleet_domain::TemplateSecretResolutionFailure>,
 {
+    let secret_bearing = runbook.has_secret_references();
+    let mut render_budget = fleet_domain::secret_preparation::SecretRenderBudget::default();
     let mut steps = Vec::new();
     for task in &runbook.tasks {
         match task {
@@ -758,11 +862,12 @@ where
                 steps.push(RunbookExecutionStep {
                     id: format!("{}:copy", copy.id),
                     action: RunbookExecutionAction::FileCopy(FileCopySpec {
+                        sensitive: false,
                         destination: PathBuf::from(&copy.dest),
                         content: copy.content.as_bytes().to_vec(),
                         mode: copy.mode.as_deref().and_then(parse_octal_mode),
                         artifact_retention_class: None,
-                        include_artifact_content: true,
+                        include_artifact_content: !secret_bearing,
                     }),
                 });
             }
@@ -770,32 +875,92 @@ where
                 let secret_backed = template.variables.values().any(|value| {
                     matches!(value, fleet_domain::TemplateVariableValue::SecretRef(_))
                 });
-                let rendered = match resolve_secret.as_mut() {
-                    Some(resolve_secret) => {
-                        fleet_domain::render_template_content_with_secret_resolver(
-                            &template.content,
-                            &template.variables,
-                            |reference| resolve_secret(reference),
-                        )
-                    }
-                    None => fleet_domain::render_template_content(
+                if secret_backed
+                    && template
+                        .mode
+                        .as_deref()
+                        .is_some_and(|mode| !matches!(parse_octal_mode(mode), Some(0o400 | 0o600)))
+                {
+                    return Err(PrimitiveError::TemplateRender(
+                        "sensitive file mode rejected".to_owned(),
+                    ));
+                }
+                fleet_domain::validate_template_content(&template.content, &template.variables)
+                    .map_err(|error| PrimitiveError::TemplateRender(error.to_string()))?;
+                if secret_backed && preview {
+                    steps.push(RunbookExecutionStep {
+                        id: format!("{}:template", template.id),
+                        action: RunbookExecutionAction::SecretTemplatePreview,
+                    });
+                    continue;
+                }
+                if secret_backed && resolve_secret.is_none() {
+                    let key = template
+                        .variables
+                        .iter()
+                        .find_map(|(key, value)| {
+                            matches!(value, fleet_domain::TemplateVariableValue::SecretRef(_))
+                                .then_some(key)
+                        })
+                        .ok_or_else(|| {
+                            PrimitiveError::TemplateRender(
+                                "invalid secret template binding".to_owned(),
+                            )
+                        })?;
+                    return Err(PrimitiveError::TemplateRender(
+                        fleet_domain::TemplateRenderError::SecretRefRequiresProvider {
+                            key: key.clone(),
+                        }
+                        .to_string(),
+                    ));
+                }
+                let mut rendered = Zeroizing::new(Vec::new());
+                if secret_bearing {
+                    fleet_domain::write_bounded_template_content(
                         &template.content,
                         &template.variables,
-                    ),
+                        render_budget.remaining_file_bytes(),
+                        |reference| match resolve_secret.as_mut() {
+                            Some(resolve) => resolve(reference),
+                            None => Err(fleet_domain::TemplateSecretResolutionFailure::Denied),
+                        },
+                        |part| {
+                            rendered.extend_from_slice(part.as_bytes());
+                            Ok(())
+                        },
+                    )
+                    .map_err(|error| PrimitiveError::TemplateRender(error.to_string()))?;
+                    render_budget.commit_file(rendered.len()).map_err(|_| {
+                        PrimitiveError::TemplateRender("template output limit exceeded".to_owned())
+                    })?;
+                } else {
+                    rendered.extend_from_slice(
+                        fleet_domain::render_template_content(
+                            &template.content,
+                            &template.variables,
+                        )
+                        .map_err(|error| PrimitiveError::TemplateRender(error.to_string()))?
+                        .as_bytes(),
+                    );
                 }
-                .map_err(|error| PrimitiveError::TemplateRender(error.to_string()))?;
+                if secret_bearing && !preview && rendered.is_empty() {
+                    return Err(PrimitiveError::TemplateRender(
+                        "empty rendered artifact is not supported".to_owned(),
+                    ));
+                }
                 steps.push(RunbookExecutionStep {
                     id: format!("{}:template", template.id),
                     action: RunbookExecutionAction::FileCopy(FileCopySpec {
+                        sensitive: secret_backed,
                         destination: PathBuf::from(&template.dest),
-                        content: rendered.into_bytes(),
+                        content: std::mem::take(&mut *rendered),
                         mode: template.mode.as_deref().and_then(parse_octal_mode),
                         artifact_retention_class: Some(
                             fleet_domain::ArtifactRetentionClass::RenderedTemplate
                                 .as_str()
                                 .to_owned(),
                         ),
-                        include_artifact_content: !secret_backed,
+                        include_artifact_content: !secret_bearing,
                     }),
                 });
             }
@@ -886,287 +1051,167 @@ pub fn execute_runbook_execution_plan_with_hooks(
     mut check_process: impl FnMut(&ProcessCheckSpec) -> Result<PrimitiveProbeResult, PrimitiveError>,
     mut collect_snapshot: impl FnMut(&SnapshotSpec) -> Result<SnapshotResult, PrimitiveError>,
 ) -> Result<RunbookExecutionReport, RunnerError> {
+    if !options.dry_run
+        && !options.check_mode
+        && plan
+            .steps
+            .iter()
+            .any(|step| matches!(step.action, RunbookExecutionAction::SecretTemplatePreview))
+    {
+        return Err(RunnerError::Primitive(
+            "unresolved secret template requires inspection mode".to_owned(),
+        ));
+    }
+    let secret_plan = plan.steps.iter().any(|step| match &step.action {
+        RunbookExecutionAction::FileCopy(spec) => spec.sensitive,
+        RunbookExecutionAction::SecretTemplatePreview => true,
+        _ => false,
+    });
     let mut outcomes = Vec::new();
     for step in &plan.steps {
         let started_at_ms = current_time_millis();
         let started = Instant::now();
-        let outcome = match &step.action {
-            RunbookExecutionAction::Command(command) => {
-                if options.dry_run {
+        let mut file_failure = None;
+        let outcome = (|| -> Result<RunbookStepOutcome, RunnerError> {
+            Ok(match &step.action {
+                RunbookExecutionAction::SecretTemplatePreview => {
+                    if !options.dry_run && !options.check_mode {
+                        return Err(RunnerError::Primitive(
+                            "unresolved secret template requires inspection mode".to_owned(),
+                        ));
+                    }
                     skipped_outcome(
                         step.id.clone(),
-                        "dry-run: command step not executed",
+                        "secret template: inspection only; provider not contacted",
                         started_at_ms,
                         started,
                     )
-                } else if options.check_mode && command.high_risk {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "check mode: high-risk command step skipped",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    if command.high_risk && !options.confirmed_high_risk {
-                        return Err(RunnerError::HighRiskConfirmationRequired(step.id.clone()));
-                    }
-                    let mut spec = CommandSpec::new(
-                        command.program.clone(),
-                        command.args.clone(),
-                        options.command_timeout,
-                    );
-                    spec.max_output_bytes = options.max_output_bytes;
-                    let output = run_command(command, &spec)?;
-                    let changed = if command.high_risk { Some(true) } else { None };
-                    let status = if output.exit_code == 0 {
-                        if changed == Some(true) {
-                            PrimitiveResultStatus::Changed
-                        } else {
-                            PrimitiveResultStatus::Success
-                        }
-                    } else {
-                        PrimitiveResultStatus::Failed
-                    };
-                    RunbookStepOutcome {
-                        id: step.id.clone(),
-                        status,
-                        changed,
-                        message: if output.exit_code == 0 {
-                            "command completed".to_owned()
-                        } else {
-                            format!("command exited with status {}", output.exit_code)
-                        },
-                        diff: None,
-                        started_at_ms,
-                        completed_at_ms: current_time_millis(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        exit_code: Some(output.exit_code),
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                        audit_metadata: format!(
-                            "primitive=command,program={},high_risk={}",
-                            command.program, command.high_risk
-                        ),
-                        artifact: None,
-                    }
                 }
-            }
-            RunbookExecutionAction::PackagePresent(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: package step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let check = package_present_check_command(&spec.name)?;
-                    let check_output = run_command(&check, &command_spec_for(&check, &options))?;
-                    let current = package_present_status(&spec.name, check_output.exit_code)?;
-                    if current.changed == Some(false) {
-                        RunbookStepOutcome {
-                            id: step.id.clone(),
-                            status: PrimitiveResultStatus::Success,
-                            changed: Some(false),
-                            message: format!("package {} is already present", spec.name),
-                            diff: None,
+
+                RunbookExecutionAction::Command(command) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: command step not executed",
                             started_at_ms,
-                            completed_at_ms: current_time_millis(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            exit_code: Some(check_output.exit_code),
-                            stdout: check_output.stdout,
-                            stderr: check_output.stderr,
-                            audit_metadata: format!(
-                                "primitive=package,name={},state=present,changed=false",
-                                spec.name
-                            ),
-                            artifact: None,
-                        }
-                    } else if options.check_mode {
-                        RunbookStepOutcome {
-                            id: step.id.clone(),
-                            status: PrimitiveResultStatus::Skipped,
-                            changed: Some(true),
-                            message: format!(
-                                "check mode: package {} is missing; install skipped",
-                                spec.name
-                            ),
-                            diff: None,
+                            started,
+                        )
+                    } else if options.check_mode && command.high_risk {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "check mode: high-risk command step skipped",
                             started_at_ms,
-                            completed_at_ms: current_time_millis(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            exit_code: Some(check_output.exit_code),
-                            stdout: check_output.stdout,
-                            stderr: check_output.stderr,
-                            audit_metadata: format!(
-                                "primitive=package,name={},state=present,changed=true,check_mode=true",
-                                spec.name
-                            ),
-                            artifact: None,
-                        }
+                            started,
+                        )
                     } else {
-                        let install = package_install_command(spec.manager, &spec.name)?;
-                        if !options.confirmed_high_risk {
+                        if command.high_risk && !options.confirmed_high_risk {
                             return Err(RunnerError::HighRiskConfirmationRequired(step.id.clone()));
                         }
-                        let install_output =
-                            run_command(&install, &command_spec_for(&install, &options))?;
-                        let success = install_output.exit_code == 0;
-                        RunbookStepOutcome {
-                            id: step.id.clone(),
-                            status: if success {
+                        let mut spec = CommandSpec::new(
+                            command.program.clone(),
+                            command.args.clone(),
+                            options.command_timeout,
+                        );
+                        spec.max_output_bytes = options.max_output_bytes;
+                        let output = run_command(command, &spec)?;
+                        let changed = if command.high_risk { Some(true) } else { None };
+                        let status = if output.exit_code == 0 {
+                            if changed == Some(true) {
                                 PrimitiveResultStatus::Changed
                             } else {
-                                PrimitiveResultStatus::Failed
-                            },
-                            changed: Some(success),
-                            message: if success {
-                                format!("package {} installed", spec.name)
+                                PrimitiveResultStatus::Success
+                            }
+                        } else {
+                            PrimitiveResultStatus::Failed
+                        };
+                        RunbookStepOutcome {
+                            id: step.id.clone(),
+                            status,
+                            changed,
+                            message: if output.exit_code == 0 {
+                                "command completed".to_owned()
                             } else {
-                                format!(
-                                    "package {} install exited with status {}",
-                                    spec.name, install_output.exit_code
-                                )
+                                format!("command exited with status {}", output.exit_code)
                             },
                             diff: None,
                             started_at_ms,
                             completed_at_ms: current_time_millis(),
                             duration_ms: started.elapsed().as_millis() as u64,
-                            exit_code: Some(install_output.exit_code),
-                            stdout: join_outputs(&check_output.stdout, &install_output.stdout),
-                            stderr: join_outputs(&check_output.stderr, &install_output.stderr),
+                            exit_code: Some(output.exit_code),
+                            stdout: output.stdout,
+                            stderr: output.stderr,
                             audit_metadata: format!(
-                                "primitive=package,name={},state=present,changed={success}",
-                                spec.name
+                                "primitive=command,program={},high_risk={}",
+                                command.program, command.high_risk
                             ),
                             artifact: None,
                         }
                     }
                 }
-            }
-            RunbookExecutionAction::ServiceApply(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: service step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let status_command = systemd_service_status_command(&spec.name)?;
-                    let status_output = run_command(
-                        &status_command,
-                        &command_spec_for(&status_command, &options),
-                    )?;
-                    let current = systemd_service_running_status(
-                        &spec.name,
-                        &status_output.stdout,
-                        Some(status_output.exit_code),
-                    )?;
-                    let needs_apply = match spec.state {
-                        ServicePrimitiveState::Started => current.changed != Some(false),
-                        ServicePrimitiveState::Restarted => true,
-                    };
-                    let needs_enable = spec.enabled == Some(true);
-                    if !needs_apply && !needs_enable {
-                        RunbookStepOutcome {
-                            id: step.id.clone(),
-                            status: PrimitiveResultStatus::Success,
-                            changed: Some(false),
-                            message: format!("service {} is already running", spec.name),
-                            diff: None,
+                RunbookExecutionAction::PackagePresent(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: package step not executed",
                             started_at_ms,
-                            completed_at_ms: current_time_millis(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            exit_code: Some(status_output.exit_code),
-                            stdout: status_output.stdout,
-                            stderr: status_output.stderr,
-                            audit_metadata: format!(
-                                "primitive=service,name={},state={:?},changed=false",
-                                spec.name, spec.state
-                            ),
-                            artifact: None,
-                        }
-                    } else if options.check_mode {
-                        RunbookStepOutcome {
-                            id: step.id.clone(),
-                            status: PrimitiveResultStatus::Skipped,
-                            changed: Some(true),
-                            message: format!(
-                                "check mode: service {} requires apply; mutation skipped",
-                                spec.name
-                            ),
-                            diff: None,
-                            started_at_ms,
-                            completed_at_ms: current_time_millis(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            exit_code: Some(status_output.exit_code),
-                            stdout: status_output.stdout,
-                            stderr: status_output.stderr,
-                            audit_metadata: format!(
-                                "primitive=service,name={},state={:?},changed=true,check_mode=true",
-                                spec.name, spec.state
-                            ),
-                            artifact: None,
-                        }
+                            started,
+                        )
                     } else {
-                        if !options.confirmed_high_risk {
-                            return Err(RunnerError::HighRiskConfirmationRequired(step.id.clone()));
-                        }
-                        let mut stdout = status_output.stdout;
-                        let mut stderr = status_output.stderr;
-                        let mut exit_code = status_output.exit_code;
-                        let mut failed_outcome = None;
-                        if needs_enable {
-                            let enable = systemd_service_enable_command(&spec.name)?;
-                            let output =
-                                run_command(&enable, &command_spec_for(&enable, &options))?;
-                            exit_code = output.exit_code;
-                            stdout = join_outputs(&stdout, &output.stdout);
-                            stderr = join_outputs(&stderr, &output.stderr);
-                            if output.exit_code != 0 {
-                                failed_outcome = Some(RunbookStepOutcome {
-                                    id: step.id.clone(),
-                                    status: PrimitiveResultStatus::Failed,
-                                    changed: Some(false),
-                                    message: format!(
-                                        "service {} enable exited with status {}",
-                                        spec.name, output.exit_code
-                                    ),
-                                    diff: None,
-                                    started_at_ms,
-                                    completed_at_ms: current_time_millis(),
-                                    duration_ms: started.elapsed().as_millis() as u64,
-                                    exit_code: Some(output.exit_code),
-                                    stdout: stdout.clone(),
-                                    stderr: stderr.clone(),
-                                    audit_metadata: format!(
-                                        "primitive=service,name={},state={:?},enable=true,changed=false",
-                                        spec.name, spec.state
-                                    ),
-                                    artifact: None,
-                                });
+                        let check = package_present_check_command(&spec.name)?;
+                        let check_output =
+                            run_command(&check, &command_spec_for(&check, &options))?;
+                        let current = package_present_status(&spec.name, check_output.exit_code)?;
+                        if current.changed == Some(false) {
+                            RunbookStepOutcome {
+                                id: step.id.clone(),
+                                status: PrimitiveResultStatus::Success,
+                                changed: Some(false),
+                                message: format!("package {} is already present", spec.name),
+                                diff: None,
+                                started_at_ms,
+                                completed_at_ms: current_time_millis(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                exit_code: Some(check_output.exit_code),
+                                stdout: check_output.stdout,
+                                stderr: check_output.stderr,
+                                audit_metadata: format!(
+                                    "primitive=package,name={},state=present,changed=false",
+                                    spec.name
+                                ),
+                                artifact: None,
                             }
-                        }
-                        if let Some(outcome) = failed_outcome {
-                            outcome
+                        } else if options.check_mode {
+                            RunbookStepOutcome {
+                                id: step.id.clone(),
+                                status: PrimitiveResultStatus::Skipped,
+                                changed: Some(true),
+                                message: format!(
+                                    "check mode: package {} is missing; install skipped",
+                                    spec.name
+                                ),
+                                diff: None,
+                                started_at_ms,
+                                completed_at_ms: current_time_millis(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                exit_code: Some(check_output.exit_code),
+                                stdout: check_output.stdout,
+                                stderr: check_output.stderr,
+                                audit_metadata: format!(
+                                    "primitive=package,name={},state=present,changed=true,check_mode=true",
+                                    spec.name
+                                ),
+                                artifact: None,
+                            }
                         } else {
-                            if needs_apply {
-                                let apply = match spec.state {
-                                    ServicePrimitiveState::Started => {
-                                        systemd_service_start_command(&spec.name)?
-                                    }
-                                    ServicePrimitiveState::Restarted => {
-                                        systemd_service_restart_command(&spec.name)?
-                                    }
-                                };
-                                let output =
-                                    run_command(&apply, &command_spec_for(&apply, &options))?;
-                                exit_code = output.exit_code;
-                                stdout = join_outputs(&stdout, &output.stdout);
-                                stderr = join_outputs(&stderr, &output.stderr);
+                            let install = package_install_command(spec.manager, &spec.name)?;
+                            if !options.confirmed_high_risk {
+                                return Err(RunnerError::HighRiskConfirmationRequired(
+                                    step.id.clone(),
+                                ));
                             }
-                            let success = exit_code == 0;
+                            let install_output =
+                                run_command(&install, &command_spec_for(&install, &options))?;
+                            let success = install_output.exit_code == 0;
                             RunbookStepOutcome {
                                 id: step.id.clone(),
                                 status: if success {
@@ -1176,160 +1221,411 @@ pub fn execute_runbook_execution_plan_with_hooks(
                                 },
                                 changed: Some(success),
                                 message: if success {
-                                    format!("service {} applied", spec.name)
+                                    format!("package {} installed", spec.name)
                                 } else {
                                     format!(
-                                        "service {} apply exited with status {}",
-                                        spec.name, exit_code
+                                        "package {} install exited with status {}",
+                                        spec.name, install_output.exit_code
                                     )
                                 },
                                 diff: None,
                                 started_at_ms,
                                 completed_at_ms: current_time_millis(),
                                 duration_ms: started.elapsed().as_millis() as u64,
-                                exit_code: Some(exit_code),
-                                stdout,
-                                stderr,
+                                exit_code: Some(install_output.exit_code),
+                                stdout: join_outputs(&check_output.stdout, &install_output.stdout),
+                                stderr: join_outputs(&check_output.stderr, &install_output.stderr),
                                 audit_metadata: format!(
-                                    "primitive=service,name={},state={:?},changed={success}",
-                                    spec.name, spec.state
+                                    "primitive=package,name={},state=present,changed={success}",
+                                    spec.name
                                 ),
                                 artifact: None,
                             }
                         }
                     }
                 }
-            }
-            RunbookExecutionAction::FileCopy(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: file copy step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else if options.check_mode {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "check mode: file copy mutation skipped",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let result = copy_file(spec)?;
-                    RunbookStepOutcome {
-                        id: step.id.clone(),
-                        status: if result.changed {
-                            PrimitiveResultStatus::Changed
+                RunbookExecutionAction::ServiceApply(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: service step not executed",
+                            started_at_ms,
+                            started,
+                        )
+                    } else {
+                        let status_command = systemd_service_status_command(&spec.name)?;
+                        let status_output = run_command(
+                            &status_command,
+                            &command_spec_for(&status_command, &options),
+                        )?;
+                        let current = systemd_service_running_status(
+                            &spec.name,
+                            &status_output.stdout,
+                            Some(status_output.exit_code),
+                        )?;
+                        let needs_apply = match spec.state {
+                            ServicePrimitiveState::Started => current.changed != Some(false),
+                            ServicePrimitiveState::Restarted => true,
+                        };
+                        let needs_enable = spec.enabled == Some(true);
+                        if !needs_apply && !needs_enable {
+                            RunbookStepOutcome {
+                                id: step.id.clone(),
+                                status: PrimitiveResultStatus::Success,
+                                changed: Some(false),
+                                message: format!("service {} is already running", spec.name),
+                                diff: None,
+                                started_at_ms,
+                                completed_at_ms: current_time_millis(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                exit_code: Some(status_output.exit_code),
+                                stdout: status_output.stdout,
+                                stderr: status_output.stderr,
+                                audit_metadata: format!(
+                                    "primitive=service,name={},state={:?},changed=false",
+                                    spec.name, spec.state
+                                ),
+                                artifact: None,
+                            }
+                        } else if options.check_mode {
+                            RunbookStepOutcome {
+                                id: step.id.clone(),
+                                status: PrimitiveResultStatus::Skipped,
+                                changed: Some(true),
+                                message: format!(
+                                    "check mode: service {} requires apply; mutation skipped",
+                                    spec.name
+                                ),
+                                diff: None,
+                                started_at_ms,
+                                completed_at_ms: current_time_millis(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                exit_code: Some(status_output.exit_code),
+                                stdout: status_output.stdout,
+                                stderr: status_output.stderr,
+                                audit_metadata: format!(
+                                    "primitive=service,name={},state={:?},changed=true,check_mode=true",
+                                    spec.name, spec.state
+                                ),
+                                artifact: None,
+                            }
                         } else {
-                            PrimitiveResultStatus::Success
-                        },
-                        changed: Some(result.changed),
-                        message: if result.changed {
-                            "file copied".to_owned()
-                        } else {
-                            "file already up to date".to_owned()
-                        },
-                        diff: Some(PrimitiveDiff {
-                            format: "sha256".to_owned(),
-                            before: result.before_checksum,
-                            after: Some(result.after_checksum.clone()),
-                        }),
-                        started_at_ms,
-                        completed_at_ms: current_time_millis(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        audit_metadata: result.audit_metadata,
-                        artifact: spec
-                            .artifact_retention_class
-                            .as_ref()
-                            .map(|retention_class| RunbookArtifactOutcome {
-                                step_id: step.id.clone(),
-                                destination: spec.destination.display().to_string(),
-                                checksum_sha256: result.after_checksum.clone(),
-                                size_bytes: result.bytes_written as u64,
-                                retention_class: retention_class.clone(),
-                                content_bytes: spec
-                                    .include_artifact_content
-                                    .then(|| spec.content.clone()),
+                            if !options.confirmed_high_risk {
+                                return Err(RunnerError::HighRiskConfirmationRequired(
+                                    step.id.clone(),
+                                ));
+                            }
+                            let mut stdout = status_output.stdout;
+                            let mut stderr = status_output.stderr;
+                            let mut exit_code = status_output.exit_code;
+                            let mut failed_outcome = None;
+                            if needs_enable {
+                                let enable = systemd_service_enable_command(&spec.name)?;
+                                let output =
+                                    run_command(&enable, &command_spec_for(&enable, &options))?;
+                                exit_code = output.exit_code;
+                                stdout = join_outputs(&stdout, &output.stdout);
+                                stderr = join_outputs(&stderr, &output.stderr);
+                                if output.exit_code != 0 {
+                                    failed_outcome = Some(RunbookStepOutcome {
+                                        id: step.id.clone(),
+                                        status: PrimitiveResultStatus::Failed,
+                                        changed: Some(false),
+                                        message: format!(
+                                            "service {} enable exited with status {}",
+                                            spec.name, output.exit_code
+                                        ),
+                                        diff: None,
+                                        started_at_ms,
+                                        completed_at_ms: current_time_millis(),
+                                        duration_ms: started.elapsed().as_millis() as u64,
+                                        exit_code: Some(output.exit_code),
+                                        stdout: stdout.clone(),
+                                        stderr: stderr.clone(),
+                                        audit_metadata: format!(
+                                            "primitive=service,name={},state={:?},enable=true,changed=false",
+                                            spec.name, spec.state
+                                        ),
+                                        artifact: None,
+                                    });
+                                }
+                            }
+                            if let Some(outcome) = failed_outcome {
+                                outcome
+                            } else {
+                                if needs_apply {
+                                    let apply = match spec.state {
+                                        ServicePrimitiveState::Started => {
+                                            systemd_service_start_command(&spec.name)?
+                                        }
+                                        ServicePrimitiveState::Restarted => {
+                                            systemd_service_restart_command(&spec.name)?
+                                        }
+                                    };
+                                    let output =
+                                        run_command(&apply, &command_spec_for(&apply, &options))?;
+                                    exit_code = output.exit_code;
+                                    stdout = join_outputs(&stdout, &output.stdout);
+                                    stderr = join_outputs(&stderr, &output.stderr);
+                                }
+                                let success = exit_code == 0;
+                                RunbookStepOutcome {
+                                    id: step.id.clone(),
+                                    status: if success {
+                                        PrimitiveResultStatus::Changed
+                                    } else {
+                                        PrimitiveResultStatus::Failed
+                                    },
+                                    changed: Some(success),
+                                    message: if success {
+                                        format!("service {} applied", spec.name)
+                                    } else {
+                                        format!(
+                                            "service {} apply exited with status {}",
+                                            spec.name, exit_code
+                                        )
+                                    },
+                                    diff: None,
+                                    started_at_ms,
+                                    completed_at_ms: current_time_millis(),
+                                    duration_ms: started.elapsed().as_millis() as u64,
+                                    exit_code: Some(exit_code),
+                                    stdout,
+                                    stderr,
+                                    audit_metadata: format!(
+                                        "primitive=service,name={},state={:?},changed={success}",
+                                        spec.name, spec.state
+                                    ),
+                                    artifact: None,
+                                }
+                            }
+                        }
+                    }
+                }
+                RunbookExecutionAction::FileCopy(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: file copy step not executed",
+                            started_at_ms,
+                            started,
+                        )
+                    } else if options.check_mode {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "check mode: file copy mutation skipped",
+                            started_at_ms,
+                            started,
+                        )
+                    } else {
+                        let result = copy_file(spec).map_err(|error| {
+                            if let PrimitiveError::SensitiveFile(category) = &error {
+                                file_failure = Some(*category);
+                            }
+                            RunnerError::from(error)
+                        })?;
+                        RunbookStepOutcome {
+                            id: step.id.clone(),
+                            status: if result.changed {
+                                PrimitiveResultStatus::Changed
+                            } else {
+                                PrimitiveResultStatus::Success
+                            },
+                            changed: Some(result.changed),
+                            message: if result.changed {
+                                "file copied".to_owned()
+                            } else {
+                                "file already up to date".to_owned()
+                            },
+                            diff: Some(PrimitiveDiff {
+                                format: "sha256".to_owned(),
+                                before: result.before_checksum,
+                                after: Some(result.after_checksum.clone()),
                             }),
+                            started_at_ms,
+                            completed_at_ms: current_time_millis(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            audit_metadata: result.audit_metadata,
+                            artifact: spec.artifact_retention_class.as_ref().map(
+                                |retention_class| RunbookArtifactOutcome {
+                                    step_id: step.id.clone(),
+                                    destination: spec.destination.display().to_string(),
+                                    checksum_sha256: result.after_checksum.clone(),
+                                    size_bytes: result.bytes_written as u64,
+                                    retention_class: retention_class.clone(),
+                                    content_bytes: spec
+                                        .include_artifact_content
+                                        .then(|| spec.content.clone()),
+                                },
+                            ),
+                        }
                     }
                 }
-            }
-            RunbookExecutionAction::PortCheck(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: port check step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let result = check_port(spec)?;
-                    probe_outcome(
-                        step.id.clone(),
-                        result,
-                        format!("primitive=port.check,host={},port={}", spec.host, spec.port),
-                        started_at_ms,
-                        started,
-                    )
-                }
-            }
-            RunbookExecutionAction::ProcessCheck(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: process check step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let result = check_process(spec)?;
-                    probe_outcome(
-                        step.id.clone(),
-                        result,
-                        format!("primitive=process.check,name={}", spec.name),
-                        started_at_ms,
-                        started,
-                    )
-                }
-            }
-            RunbookExecutionAction::Snapshot(spec) => {
-                if options.dry_run {
-                    skipped_outcome(
-                        step.id.clone(),
-                        "dry-run: snapshot step not executed",
-                        started_at_ms,
-                        started,
-                    )
-                } else {
-                    let result = collect_snapshot(spec)?;
-                    RunbookStepOutcome {
-                        id: step.id.clone(),
-                        status: PrimitiveResultStatus::Success,
-                        changed: Some(false),
-                        message: result.message,
-                        diff: None,
-                        started_at_ms,
-                        completed_at_ms: current_time_millis(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        exit_code: None,
-                        stdout: result.body,
-                        stderr: String::new(),
-                        audit_metadata: format!("primitive={}", spec.kind.as_primitive_name()),
-                        artifact: None,
+                RunbookExecutionAction::PortCheck(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: port check step not executed",
+                            started_at_ms,
+                            started,
+                        )
+                    } else {
+                        let result = check_port(spec)?;
+                        probe_outcome(
+                            step.id.clone(),
+                            result,
+                            format!("primitive=port.check,host={},port={}", spec.host, spec.port),
+                            started_at_ms,
+                            started,
+                        )
                     }
                 }
+                RunbookExecutionAction::ProcessCheck(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: process check step not executed",
+                            started_at_ms,
+                            started,
+                        )
+                    } else {
+                        let result = check_process(spec)?;
+                        probe_outcome(
+                            step.id.clone(),
+                            result,
+                            format!("primitive=process.check,name={}", spec.name),
+                            started_at_ms,
+                            started,
+                        )
+                    }
+                }
+                RunbookExecutionAction::Snapshot(spec) => {
+                    if options.dry_run {
+                        skipped_outcome(
+                            step.id.clone(),
+                            "dry-run: snapshot step not executed",
+                            started_at_ms,
+                            started,
+                        )
+                    } else {
+                        let result = collect_snapshot(spec)?;
+                        RunbookStepOutcome {
+                            id: step.id.clone(),
+                            status: PrimitiveResultStatus::Success,
+                            changed: Some(false),
+                            message: result.message,
+                            diff: None,
+                            started_at_ms,
+                            completed_at_ms: current_time_millis(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            exit_code: None,
+                            stdout: result.body,
+                            stderr: String::new(),
+                            audit_metadata: format!("primitive={}", spec.kind.as_primitive_name()),
+                            artifact: None,
+                        }
+                    }
+                }
+            })
+        })();
+        let mut outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) if !secret_plan => return Err(error),
+            Err(error) => {
+                secret_runbook_failure_outcome(step, &error, file_failure, started_at_ms, started)
             }
         };
+        if secret_plan {
+            outcome.stdout.zeroize();
+            outcome.stderr.zeroize();
+        }
+        let stop = secret_plan
+            && matches!(
+                outcome.status,
+                PrimitiveResultStatus::Failed
+                    | PrimitiveResultStatus::Rejected
+                    | PrimitiveResultStatus::Canceled
+            );
         outcomes.push(outcome);
+        if stop {
+            break;
+        }
     }
     Ok(RunbookExecutionReport {
         runbook_name: plan.runbook_name.clone(),
         outcomes,
     })
+}
+
+/// Retains observed application and omits opaque adapter diagnostics and artifact bodies.
+fn secret_runbook_failure_outcome(
+    step: &RunbookExecutionStep,
+    error: &RunnerError,
+    file_failure: Option<sensitive_file::SensitiveFileError>,
+    started_at_ms: u64,
+    started: Instant,
+) -> RunbookStepOutcome {
+    use sensitive_file::SensitiveFileError;
+    let published = file_failure == Some(SensitiveFileError::PublishedDurabilityUnknown);
+    let artifact = if published {
+        match &step.action {
+            RunbookExecutionAction::FileCopy(spec) => {
+                spec.artifact_retention_class
+                    .as_ref()
+                    .map(|class| RunbookArtifactOutcome {
+                        step_id: step.id.clone(),
+                        destination: spec.destination.display().to_string(),
+                        checksum_sha256: sha256_hex(&spec.content),
+                        size_bytes: spec.content.len() as u64,
+                        retention_class: class.clone(),
+                        content_bytes: None,
+                    })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let message = match file_failure {
+        Some(category) => category.to_string(),
+        None => match error {
+            RunnerError::Timeout => "command timed out",
+            RunnerError::Canceled => "command was canceled",
+            RunnerError::HighRiskConfirmationRequired(_) => "high-risk confirmation required",
+            _ => "runbook primitive failed",
+        }
+        .to_owned(),
+    };
+    let status = match error {
+        RunnerError::Canceled => PrimitiveResultStatus::Canceled,
+        RunnerError::HighRiskConfirmationRequired(_) => PrimitiveResultStatus::Rejected,
+        _ => PrimitiveResultStatus::Failed,
+    };
+    RunbookStepOutcome {
+        id: step.id.clone(),
+        status,
+        changed: file_failure.map(|_| published),
+        message,
+        diff: None,
+        started_at_ms,
+        completed_at_ms: current_time_millis(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        audit_metadata: match file_failure {
+            Some(_) if published => {
+                "primitive=sensitive_file,publication=published_durability_unknown"
+            }
+            Some(_) => "primitive=sensitive_file,publication=not_published",
+            None => "primitive=runbook,failure=host_operation_failed",
+        }
+        .to_owned(),
+        artifact,
+    }
 }
 
 fn skipped_outcome(
@@ -1502,13 +1798,35 @@ fn parse_octal_mode(value: &str) -> Option<u32> {
     u32::from_str_radix(value.trim_start_matches('0'), 8).ok()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileCopySpec {
+    /// Host protection is independent of whole-Runbook artifact-body omission.
+    pub sensitive: bool,
     pub destination: PathBuf,
     pub content: Vec<u8>,
     pub mode: Option<u32>,
     pub artifact_retention_class: Option<String>,
     pub include_artifact_content: bool,
+}
+
+impl std::fmt::Debug for FileCopySpec {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileCopySpec")
+            .field("sensitive", &self.sensitive)
+            .field("destination", &self.destination)
+            .field("content", &"[REDACTED]")
+            .field("mode", &self.mode)
+            .field("artifact_retention_class", &self.artifact_retention_class)
+            .field("include_artifact_content", &self.include_artifact_content)
+            .finish()
+    }
+}
+
+impl Drop for FileCopySpec {
+    fn drop(&mut self) {
+        self.content.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1700,7 +2018,22 @@ impl CheckObservation {
     }
 }
 
+/// Formats public file-copy execution metadata without host I/O. This material
+/// belongs to task output, not operational logs; sensitive publication has its
+/// separate redacted metadata path.
+pub fn public_file_copy_audit_metadata(spec: &FileCopySpec, changed: bool, atomic: bool) -> String {
+    format!(
+        "destination={},changed={changed},bytes={},atomic={atomic}",
+        spec.destination.display(),
+        spec.content.len()
+    )
+}
+
 pub fn copy_file_atomic(spec: &FileCopySpec) -> Result<FileCopyResult, PrimitiveError> {
+    if spec.sensitive {
+        return sensitive_file::copy_sensitive_file_atomic(spec)
+            .map_err(PrimitiveError::SensitiveFile);
+    }
     copy_file_with_rename(spec, |from, to| fs::rename(from, to))
 }
 
@@ -1731,11 +2064,7 @@ fn copy_file_with_rename(
             before_checksum,
             after_checksum,
             bytes_written: spec.content.len(),
-            audit_metadata: format!(
-                "destination={},changed=false,bytes={},atomic=true",
-                spec.destination.display(),
-                spec.content.len()
-            ),
+            audit_metadata: public_file_copy_audit_metadata(spec, false, true),
             atomic: true,
         });
     }
@@ -1772,11 +2101,7 @@ fn copy_file_with_rename(
         before_checksum,
         after_checksum,
         bytes_written: spec.content.len(),
-        audit_metadata: format!(
-            "destination={},changed=true,bytes={},atomic={atomic}",
-            spec.destination.display(),
-            spec.content.len()
-        ),
+        audit_metadata: public_file_copy_audit_metadata(spec, true, atomic),
         atomic,
     })
 }
@@ -2623,7 +2948,11 @@ steps:
 
     #[test]
     fn secret_template_execution_omits_artifact_body_from_report() {
-        let dir = temp_test_dir("secret-template-no-artifact-body");
+        let dir = temp_test_dir("secret-template-no-artifact-body")
+            .canonicalize()
+            .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let template_destination = dir.join("app.conf");
         let raw_secret = "raw-secret-render-fixture";
         let runbook = fleet_domain::parse_runbook_document(&format!(
@@ -3026,6 +3355,7 @@ spec:
             steps: vec![RunbookExecutionStep {
                 id: "config:copy".to_owned(),
                 action: RunbookExecutionAction::FileCopy(FileCopySpec {
+                    sensitive: false,
                     destination: PathBuf::from("/tmp/app.conf"),
                     content: b"same".to_vec(),
                     mode: None,
@@ -3280,6 +3610,7 @@ spec:
             steps: vec![RunbookExecutionStep {
                 id: "copy".to_owned(),
                 action: RunbookExecutionAction::FileCopy(FileCopySpec {
+                    sensitive: false,
                     destination: PathBuf::from("/tmp/fleet-dry-run"),
                     content: b"hello".to_vec(),
                     mode: None,
@@ -3402,6 +3733,7 @@ spec:
         let destination = dir.join("app.conf");
 
         let result = copy_file_atomic(&FileCopySpec {
+            sensitive: false,
             destination: destination.clone(),
             content: b"worker_processes 2;\n".to_vec(),
             mode: Some(0o600),
@@ -3428,6 +3760,7 @@ spec:
         fs::write(&destination, "same").unwrap();
 
         let result = copy_file_atomic(&FileCopySpec {
+            sensitive: false,
             destination: destination.clone(),
             content: b"same".to_vec(),
             mode: None,
@@ -3446,6 +3779,7 @@ spec:
     fn file_copy_rejects_unsafe_destination() {
         assert!(matches!(
             copy_file_atomic(&FileCopySpec {
+                sensitive: false,
                 destination: PathBuf::from("../relative.conf"),
                 content: Vec::new(),
                 mode: None,
@@ -3463,6 +3797,7 @@ spec:
 
         assert!(matches!(
             copy_file_atomic(&FileCopySpec {
+                sensitive: false,
                 destination,
                 content: b"body".to_vec(),
                 mode: None,
@@ -3481,6 +3816,7 @@ spec:
 
         let result = copy_file_with_rename(
             &FileCopySpec {
+                sensitive: false,
                 destination: destination.clone(),
                 content: b"body".to_vec(),
                 mode: None,
@@ -3509,6 +3845,7 @@ spec:
 
         let result = copy_file_with_rename(
             &FileCopySpec {
+                sensitive: false,
                 destination: destination.clone(),
                 content: b"fallback".to_vec(),
                 mode: None,

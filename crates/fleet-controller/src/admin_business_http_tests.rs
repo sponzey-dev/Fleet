@@ -6,6 +6,109 @@ use fleet_domain::{AgentFingerprint, AgentIdentity, AgentName, AgentPublicKey};
 
 const REMEDIATION_READ_ONLY_RUNBOOK: &str = "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: identity-smoke\nselector: role=web\nsteps:\n  - id: collect\n    facts.collect:\n";
 
+#[test]
+fn command_http_rejects_low_capacity_after_auth_without_creating_a_job() {
+    let server = Server::with_storage(
+        false,
+        fleet_application::storage_observation::StorageProtectionSettings::new(
+            u64::MAX - 1,
+            u64::MAX,
+        )
+        .unwrap(),
+    );
+    let body = serde_json::json!({"job_id":"pressure-command","target_agent_ids":["guard-agent"],"program":"uptime","args":[],"timeout_seconds":30,"confirmed_high_risk":false});
+    let anonymous = server
+        .client
+        .post(format!("{}/api/jobs/command", server.origin))
+        .json(&body)
+        .send()
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    assert!(!anonymous.text().unwrap().contains("storage_pressure"));
+    let (cookie, owner) = server.login();
+    let store = SqliteStore::open(server._root.path().join("controller/fleet.db")).unwrap();
+    save_offline_agent(&store);
+    let connection =
+        rusqlite::Connection::open(server._root.path().join("controller/fleet.db")).unwrap();
+    let counts = || {
+        connection.query_row("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM approval_requests)",[], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?))).unwrap()
+    };
+    let before = counts();
+    let denied = mutation(
+        &server,
+        &cookie,
+        &owner,
+        reqwest::Method::POST,
+        "/api/jobs/command",
+        body.clone(),
+    );
+    assert_eq!(denied.status(), 503);
+    assert_eq!(denied.headers()["cache-control"], "no-store");
+    assert_eq!(
+        denied.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"error":"storage_pressure","reason":"low_space"})
+    );
+    assert_eq!(counts(), before);
+    let (viewer_cookie, viewer) = server.active_user(&cookie, "pressure_viewer", AdminRole::Viewer);
+    let forbidden = mutation(
+        &server,
+        &viewer_cookie,
+        &viewer,
+        reqwest::Method::POST,
+        "/api/jobs/command",
+        body,
+    );
+    assert_eq!(forbidden.status(), 403);
+    assert!(!forbidden.text().unwrap().contains("storage_pressure"));
+    let read = server
+        .client
+        .get(format!("{}/api/agents", server.origin))
+        .header("Cookie", &viewer_cookie)
+        .send()
+        .unwrap();
+    assert_eq!(read.status(), 200, "pressure does not block existing reads");
+}
+
+#[test]
+fn direct_runbook_and_drift_http_reject_low_capacity_without_creation_effects() {
+    let server = Server::with_storage(
+        false,
+        fleet_application::storage_observation::StorageProtectionSettings::new(
+            u64::MAX - 1,
+            u64::MAX,
+        )
+        .unwrap(),
+    );
+    let (cookie, owner) = server.login();
+    let store = SqliteStore::open(server._root.path().join("controller/fleet.db")).unwrap();
+    save_offline_agent(&store);
+    let connection =
+        rusqlite::Connection::open(server._root.path().join("controller/fleet.db")).unwrap();
+    let counts = || {
+        connection.query_row("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM approval_requests),(SELECT count(*) FROM audit_events)",[], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?))).unwrap()
+    };
+    let before = counts();
+    for (path, body) in [
+        (
+            "/api/jobs/runbook",
+            serde_json::json!({"job_id":"pressure-runbook","target_agent_ids":["guard-agent"],"runbook_document":REMEDIATION_READ_ONLY_RUNBOOK,"timeout_seconds":30,"confirmed_high_risk":true}),
+        ),
+        (
+            "/api/jobs/drift-check",
+            serde_json::json!({"job_id":"pressure-drift","target_agent_ids":["guard-agent"],"policy_document":include_str!("../../../examples/policies/nginx-running.yml"),"timeout_seconds":30}),
+        ),
+    ] {
+        let denied = mutation(&server, &cookie, &owner, reqwest::Method::POST, path, body);
+        assert_eq!(denied.status(), 503, "{path}");
+        assert_eq!(denied.headers()["cache-control"], "no-store");
+        assert_eq!(
+            denied.json::<serde_json::Value>().unwrap(),
+            serde_json::json!({"error":"storage_pressure","reason":"low_space"})
+        );
+        assert_eq!(counts(), before, "no creation effects for {path}");
+    }
+}
+
 fn save_proposed_remediation(store: &SqliteStore, id: &str) {
     store
         .save_remediation_request_record(&fleet_application::RemediationRequestRecord {
@@ -24,6 +127,78 @@ fn save_proposed_remediation(store: &SqliteStore, id: &str) {
             updated_at: UNIX_EPOCH,
         })
         .unwrap();
+}
+
+#[test]
+fn remediation_storage_pressure_allows_request_but_rolls_back_approval_and_new_job() {
+    let server = Server::with_storage(
+        false,
+        fleet_application::storage_observation::StorageProtectionSettings::new(
+            u64::MAX - 1,
+            u64::MAX,
+        )
+        .unwrap(),
+    );
+    let (cookie, owner) = server.login();
+    let path = server._root.path().join("controller/fleet.db");
+    let store = SqliteStore::open(&path).unwrap();
+    save_offline_agent(&store);
+    save_proposed_remediation(&store, "storage-remed");
+    let requested = mutation(
+        &server,
+        &cookie,
+        &owner,
+        reqwest::Method::POST,
+        "/api/remediations/storage-remed/approval-request",
+        serde_json::json!({"approval_id":"storage-remed-approval","job_id":"storage-remed-job","reason":"owned storage fixture","expires_in_seconds":120}),
+    );
+    assert_eq!(
+        requested.status(),
+        201,
+        "approval request creates no Job and remains allowed"
+    );
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let counts = || {
+        connection.query_row("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM task_assignments),(SELECT count(*) FROM audit_events)",[], |row| Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?))).unwrap()
+    };
+    let before = counts();
+    let approval = store
+        .find_approval_request("storage-remed-approval")
+        .unwrap()
+        .unwrap();
+    let remediation = store
+        .find_remediation_request_record("storage-remed")
+        .unwrap()
+        .unwrap();
+    let denied = mutation(
+        &server,
+        &cookie,
+        &owner,
+        reqwest::Method::POST,
+        "/api/remediations/storage-remed/approve",
+        serde_json::json!({"approval_id":"storage-remed-approval","job_id":"storage-remed-job","runbook_document":REMEDIATION_READ_ONLY_RUNBOOK,"timeout_seconds":30,"expires_in_seconds":120,"reason":"owned storage fixture"}),
+    );
+    assert_eq!(denied.status(), 503);
+    assert_eq!(denied.headers()["cache-control"], "no-store");
+    assert_eq!(
+        denied.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"error":"storage_pressure","reason":"low_space"})
+    );
+    assert_eq!(counts(), before);
+    assert_eq!(
+        store
+            .find_approval_request("storage-remed-approval")
+            .unwrap()
+            .unwrap(),
+        approval
+    );
+    assert_eq!(
+        store
+            .find_remediation_request_record("storage-remed")
+            .unwrap()
+            .unwrap(),
+        remediation
+    );
 }
 
 #[test]
@@ -108,6 +283,7 @@ fn retained_remediation_context(approve: bool) {
             &store,
             &ControllerIdentity::dev_insecure(),
             &context,
+            &TestAllowStorage,
         )
         .map(|_| ())
     } else {
@@ -480,6 +656,7 @@ fn remediation_signing_releases_the_writer_and_rejects_late_revocation_or_state_
                 expires_at: now + Duration::from_secs(120),
                 nonce_prefix: "nonce-remed-sign".to_owned(),
             },
+            &TestAllowStorage,
         );
         let expected = if matches!(change, Change::Logout) {
             AdminAccessError::Unauthorized
@@ -887,9 +1064,9 @@ fn retained_structured_context(runbook: bool) {
     let identity = ControllerIdentity::dev_insecure();
     let create = |id: &str| {
         if runbook {
-            create_runbook_job(&body(id), &store, &identity, &context)
+            create_runbook_job(&body(id), &store, &identity, &context, &TestAllowStorage)
         } else {
-            create_drift_check_job(&body(id), &store, &identity, &context)
+            create_drift_check_job(&body(id), &store, &identity, &context, &TestAllowStorage)
         }
     };
     assert!(
@@ -1380,6 +1557,7 @@ fn command_transaction_serializes_the_guard_and_preserves_a_job_committed_before
             operation: &dyn AdminOperation,
             creation: &PreparedCommandJob,
             metadata: &CommandCreationMetadata,
+            storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
         ) -> Result<(), AdminCommandCommitError<Self::Error>> {
             self.store.commit_admin_command_record(
                 principal,
@@ -1389,6 +1567,7 @@ fn command_transaction_serializes_the_guard_and_preserves_a_job_committed_before
                 },
                 creation,
                 metadata,
+                storage,
             )
         }
     }
@@ -1465,6 +1644,7 @@ fn command_transaction_serializes_the_guard_and_preserves_a_job_committed_before
                     "[\"guard-agent\"]".to_owned(),
                 )
                 .unwrap(),
+                &TestAllowStorage,
             )
             .is_ok()
         });
@@ -1693,6 +1873,7 @@ fn command_preparation_keeps_sqlite_writer_available_and_revoked_proof_never_com
         },
         &CommandCreationMetadata::new(1, None, "explicit_ids", "[\"guard-agent\"]".to_owned())
             .unwrap(),
+        &TestAllowStorage,
     );
     assert!(matches!(
         result,
@@ -1736,7 +1917,16 @@ fn revoked_context_cannot_create_command(disable: bool) {
         serde_json::json!({"job_id":job,"target_agent_ids":["guard-agent"],"program":"uptime","args":[],"timeout_seconds":30,"confirmed_high_risk":false,"confirmed_by":"untrusted-body-actor","expires_in_seconds":120}).to_string()
     };
     let identity = ControllerIdentity::dev_insecure();
-    assert!(create_command_job(&body("guard-before"), &store, &identity, &context).is_ok());
+    assert!(
+        create_command_job(
+            &body("guard-before"),
+            &store,
+            &identity,
+            &context,
+            &TestAllowStorage
+        )
+        .is_ok()
+    );
     assert!(store.find_job_summary("guard-before").unwrap().is_some());
     let revoked = if disable {
         mutation(
@@ -1768,7 +1958,13 @@ fn revoked_context_cannot_create_command(disable: bool) {
             .status(),
         401
     );
-    let result = create_command_job(&body("guard-after"), &store, &identity, &context);
+    let result = create_command_job(
+        &body("guard-after"),
+        &store,
+        &identity,
+        &context,
+        &TestAllowStorage,
+    );
     assert!(
         matches!(
             result,
@@ -1874,6 +2070,22 @@ fn human_logout_keeps_agent_websocket_and_delivered_job_and_survives_controller_
         read(&mut socket).payload,
         fleet_protocol::WirePayload::AuthAccepted { .. }
     ));
+    send(
+        &mut socket,
+        fleet_protocol::WirePayload::Heartbeat {
+            agent_id: "guard-agent".into(),
+            status: "online".into(),
+        },
+        "identity-first-heartbeat",
+    );
+    send(
+        &mut socket,
+        fleet_protocol::WirePayload::MetricsSnapshot {
+            agent_id: "guard-agent".into(),
+            body: serde_json::json!({"fleet_storage":{"profile":fleet_protocol::FLEET_STORAGE_PROFILE}}).to_string(),
+        },
+        "identity-guard-support",
+    );
     let body = serde_json::json!({"job_id":"delivered-before-logout","target_agent_ids":["guard-agent"],
         "program":"uptime","args":[],"timeout_seconds":30,"confirmed_high_risk":false,"expires_in_seconds":120});
     let created = mutation(
@@ -1947,6 +2159,7 @@ fn human_logout_keeps_agent_websocket_and_delivered_job_and_survives_controller_
     assert!(matches!(server.thread.take().unwrap().join(), Ok(Ok(()))));
     let port = url::Url::parse(&server.origin).unwrap().port().unwrap();
     let config = ControllerServerConfig {
+        storage_protection: Default::default(),
         host: "127.0.0.1".to_owned(),
         port,
         external_url: Some(server.origin.clone()),

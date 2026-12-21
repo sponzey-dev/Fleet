@@ -19,7 +19,7 @@ Use these publisher values for all five packages:
 | Field | Value |
 | --- | --- |
 | Provider | GitHub Actions |
-| Organization or user | `sponzey-lab` |
+| Organization or user | `sponzey-dev` |
 | Repository | `Fleet` |
 | Workflow filename | `npm-release.yml` |
 | Environment | Empty |

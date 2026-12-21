@@ -1,0 +1,117 @@
+{
+  "profile": "fleet_storage_v1",
+  "scope": "agent",
+  "sequence": "1",
+  "state": "normal",
+  "reason": null,
+  "completeness": "complete",
+  "capacity_observed_at_ms": "100000",
+  "usage_observed_at_ms": "100000",
+  "capacity_elapsed_ms": "1",
+  "usage_elapsed_ms": "2",
+  "usage_freshness": "fresh",
+  "policy": {
+    "block_bytes": "10",
+    "warn_bytes": "20",
+    "sample_interval_ms": "15000",
+    "display_max_age_ms": "45000",
+    "admission_max_age_ms": "1000"
+  },
+  "volumes": [
+    {
+      "id": "volume-1",
+      "total_bytes": "1000",
+      "available_bytes": "900",
+      "observed_at_ms": "100000",
+      "state": "normal",
+      "reason": null
+    }
+  ],
+  "locations": [
+    {
+      "id": "agent_journal",
+      "volume_id": "volume-1",
+      "issue": null
+    },
+    {
+      "id": "agent_nonce",
+      "volume_id": "volume-1",
+      "issue": null
+    }
+  ],
+  "components": [
+    {
+      "id": "agent_journal",
+      "present": true,
+      "logical_bytes": "1",
+      "allocated_bytes": "4096",
+      "completeness": "complete",
+      "entries_observed": "1",
+      "issue": null,
+      "logical_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      },
+      "allocated_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      }
+    },
+    {
+      "id": "agent_rollback_journal",
+      "present": true,
+      "logical_bytes": "1",
+      "allocated_bytes": "4096",
+      "completeness": "complete",
+      "entries_observed": "1",
+      "issue": null,
+      "logical_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      },
+      "allocated_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      }
+    },
+    {
+      "id": "agent_nonce",
+      "present": true,
+      "logical_bytes": "1",
+      "allocated_bytes": "4096",
+      "completeness": "complete",
+      "entries_observed": "1",
+      "issue": null,
+      "logical_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      },
+      "allocated_growth": {
+        "state": "unknown",
+        "reason": "first_sample",
+        "delta_bytes": null,
+        "elapsed_ms": null
+      }
+    }
+  ],
+  "logical_journal": {
+    "observed_at_ms": "100000",
+    "used_reports": "0",
+    "used_bytes": "0",
+    "limit_reports": "4096",
+    "limit_bytes": "67108864",
+    "final_reserve_reports": "4",
+    "final_reserve_bytes": "4194304",
+    "issue": null
+  }
+}

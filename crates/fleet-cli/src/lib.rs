@@ -1,14 +1,27 @@
 use clap::{Args, Parser, Subcommand};
 mod admin_local;
 mod admin_password_input;
+mod agent_peer;
+mod agent_secret_cleanup;
+mod agent_secret_preparation;
+mod agent_storage;
+mod agent_storage_metadata;
+mod artifact_runbook;
 #[cfg(test)]
 mod cli_profile_tests;
+mod controller_shutdown;
 #[cfg(test)]
 mod controller_snapshot_tests;
+mod secret_runbook;
+#[cfg(test)]
+mod storage_bootstrap_tests;
+mod storage_cli;
 pub use admin_password_input::PasswordInputError;
+#[cfg(test)]
+use fleet_application::DisabledSecretProvider;
 use fleet_application::{
-    ControllerDeliveryIdentity, DisabledSecretProvider, ResolvedSecret, RetentionPolicy,
-    RunRetentionCleanup, RunRetentionCleanupInput, SecretProvider, SecretProviderError,
+    ControllerDeliveryIdentity, ResolvedSecret, RetentionPolicy, RunRetentionCleanup,
+    RunRetentionCleanupInput, SecretProvider, SecretProviderError,
 };
 use fleet_core::{
     DatabaseSettings, LogProfile, format_error_message, format_warning_message, init_logging,
@@ -33,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_rustls::rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Connector, Message};
+use zeroize::Zeroize;
 
 #[cfg(test)]
 use std::sync::mpsc;
@@ -110,6 +124,7 @@ pub enum Command {
     Run(RunCommand),
     Facts(FactsCommand),
     Metrics(MetricsCommand),
+    Storage(storage_cli::StorageCommand),
     Logs(LogsCommand),
     Drift(DriftCommand),
     Apply(ApplyCommand),
@@ -156,7 +171,7 @@ impl std::fmt::Debug for LoginCommand {
     }
 }
 
-#[derive(Debug, Args, Clone)]
+#[derive(Args, Clone)]
 pub struct ProtectedApiArgs {
     #[arg(long)]
     pub controller_url: Option<String>,
@@ -166,10 +181,55 @@ pub struct ProtectedApiArgs {
     pub profile_path: PathBuf,
 }
 
+impl std::fmt::Debug for ProtectedApiArgs {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProtectedApiArgs([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct StorageProtectionArgs {
+    #[arg(long = "storage-block-bytes", default_value_t = fleet_application::storage_observation::DEFAULT_STORAGE_BLOCK_BYTES, help = "Block new work at or below this many available bytes in Fleet storage")]
+    block_bytes: u64,
+    #[arg(long = "storage-warn-bytes", default_value_t = fleet_application::storage_observation::DEFAULT_STORAGE_WARN_BYTES, help = "Warn at or below this many available bytes; must exceed the block threshold")]
+    warn_bytes: u64,
+}
+
+impl StorageProtectionArgs {
+    fn settings(
+        &self,
+    ) -> Result<fleet_application::storage_observation::StorageProtectionSettings, CliError> {
+        fleet_application::storage_observation::StorageProtectionSettings::new(
+            self.block_bytes,
+            self.warn_bytes,
+        )
+        .map_err(CliError::StorageSettings)
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct ControllerCommand {
     #[command(subcommand)]
     pub command: ControllerSubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct ControllerServiceListener {
+    /// Address on which the Controller listens.
+    #[arg(long)]
+    host: Option<String>,
+    /// Port on which the Controller listens.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Public HTTP(S) origin used by Agents and administrators.
+    #[arg(long)]
+    external_url: Option<String>,
+    /// Absolute path to the PEM certificate chain for built-in HTTPS.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// Absolute path to the PEM private key for built-in HTTPS.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -196,6 +256,8 @@ pub enum ControllerSubcommand {
     Start {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        #[command(flatten)]
+        storage: StorageProtectionArgs,
         #[arg(long, default_value_t = 7700)]
         port: u16,
         #[arg(
@@ -205,7 +267,7 @@ pub enum ControllerSubcommand {
         external_url: Option<String>,
         #[arg(
             long,
-            help = "Controller database URL; sqlite:// works today, postgresql:// is recognized but not implemented yet"
+            help = "Controller database URL. SQLite (sqlite://) is supported. PostgreSQL Controller startup is unsupported because assignment and report recovery are unavailable."
         )]
         db: Option<String>,
         #[arg(long, help = "PEM certificate chain for built-in HTTPS listener")]
@@ -221,6 +283,8 @@ pub enum ControllerSubcommand {
         data_dir: PathBuf,
     },
     InstallService {
+        #[command(flatten)]
+        listener: ControllerServiceListener,
         #[arg(long)]
         binary: Option<PathBuf>,
         #[arg(long, default_value = "/var/lib/fleet")]
@@ -534,9 +598,16 @@ pub enum AgentSubcommand {
         data_dir: PathBuf,
         #[arg(
             long,
-            help = "Send one heartbeat, process pending signed tasks once, then exit"
+            help = "Use a single Controller session. The Agent stays connected after the first heartbeat and can execute pending signed tasks. It exits without reconnecting when the first session ends or the connection attempt fails."
         )]
         once: bool,
+        #[arg(
+            long,
+            help = "Read private OpenBao KV v2 configuration once at Agent startup; changes require restart"
+        )]
+        openbao_config: Option<PathBuf>,
+        #[command(flatten)]
+        storage: StorageProtectionArgs,
         #[arg(
             long,
             default_value_t = 30,
@@ -1021,6 +1092,7 @@ impl UpgradeChannelArg {
 
 #[derive(Debug)]
 pub enum CliError {
+    StorageSettings(fleet_domain::storage_pressure::StoragePolicyError),
     AdminInput(PasswordInputError),
     AdminIdentity(fleet_application::admin_identity::AdminAccessError),
     AdminLocalRequiresSqlite,
@@ -1031,7 +1103,11 @@ pub enum CliError {
     Identity(fleet_core::IdentityError),
     Store(fleet_store::StoreError),
     Http(String),
-    ControllerNotInitialized { data_dir: PathBuf },
+    /// Conflicting signed context/input cannot replace retained execution ownership.
+    TaskDeliveryConflict,
+    ControllerNotInitialized {
+        data_dir: PathBuf,
+    },
     HighRiskConfirmationRequired,
     EmptyCommand,
     MissingPolicy,
@@ -1040,12 +1116,14 @@ pub enum CliError {
     ServiceOperationRequiresRoot,
     ServiceBinaryMustBeAbsolute(PathBuf),
     InvalidServiceAccount(String),
+    InvalidServiceArgument,
     UpgradeRequiresDryRun,
 }
 
 impl Display for CliError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StorageSettings(error) => Display::fmt(error, formatter),
             Self::AdminInput(error) => Display::fmt(error, formatter),
             Self::AdminIdentity(error) => Display::fmt(error, formatter),
             Self::AdminLocalRequiresSqlite => formatter.write_str("local administrator commands require the same SQLite database as the Controller; Postgres Controller readiness is unsupported"),
@@ -1056,6 +1134,7 @@ impl Display for CliError {
             Self::Identity(error) => write!(formatter, "identity error: {error}"),
             Self::Store(error) => write!(formatter, "store error: {error:?}"),
             Self::Http(error) => write!(formatter, "http error: {error}"),
+            Self::TaskDeliveryConflict => formatter.write_str("task delivery conflicts with a recorded execution"),
             Self::ControllerNotInitialized { data_dir } => {
                 write!(
                     formatter,
@@ -1086,6 +1165,7 @@ impl Display for CliError {
                     "systemd service operations require root; rerun with sudo"
                 )
             }
+            Self::InvalidServiceArgument => formatter.write_str("invalid systemd argument: use UTF-8 without control characters, percent signs or dollar signs, and a valid bind host"),
             Self::ServiceBinaryMustBeAbsolute(path) => {
                 write!(
                     formatter,
@@ -1179,6 +1259,7 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
         Command::Run(command) => execute_run(command),
         Command::Facts(command) => execute_facts(command),
         Command::Metrics(command) => execute_metrics(command),
+        Command::Storage(command) => storage_cli::execute(command),
         Command::Logs(command) => execute_logs(command),
         Command::Drift(command) => execute_drift(command),
         Command::Apply(command) => execute_apply(command),
@@ -1523,7 +1604,7 @@ fn run_command_api_args(command: &RunCommand) -> ProtectedApiArgs {
 }
 
 impl ProtectedApiClient {
-    fn request(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, CliError> {
+    fn transport(&self) -> Result<reqwest::blocking::Client, CliError> {
         let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
@@ -1533,9 +1614,13 @@ impl ProtectedApiClient {
                 .map_err(|_| CliError::Http("invalid CLI public CA certificate".into()))?;
             builder = builder.add_root_certificate(certificate);
         }
-        let client = builder
+        builder
             .build()
-            .map_err(|_| CliError::Http("could not initialize protected HTTP client".into()))?;
+            .map_err(|_| CliError::Http("could not initialize protected HTTP client".into()))
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, CliError> {
+        let client = self.transport()?;
         let response = http_request_url_with_client(
             &client,
             &self.controller_url,
@@ -1931,6 +2016,7 @@ fn execute_controller(command: ControllerCommand) -> Result<(), CliError> {
         ControllerSubcommand::Start {
             host,
             port,
+            storage,
             external_url,
             db,
             tls_cert,
@@ -1938,9 +2024,10 @@ fn execute_controller(command: ControllerCommand) -> Result<(), CliError> {
             agent_client_ca_cert,
             data_dir,
         } => {
+            let storage_protection = storage.settings()?;
             let database = parse_controller_database_settings(db.as_deref(), &data_dir)?;
             ensure_controller_initialized_for_start(&data_dir)?;
-            fleet_controller::start_controller_server(fleet_controller::ControllerServerConfig {
+            controller_shutdown::run(fleet_controller::ControllerServerConfig {
                 host,
                 port,
                 external_url,
@@ -1950,10 +2037,12 @@ fn execute_controller(command: ControllerCommand) -> Result<(), CliError> {
                 data_dir,
                 database: Some(database),
                 secret_provider: None,
+                storage_protection,
             })?;
             Ok(())
         }
         ControllerSubcommand::InstallService {
+            listener,
             binary,
             data_dir,
             user,
@@ -1966,6 +2055,7 @@ fn execute_controller(command: ControllerCommand) -> Result<(), CliError> {
                 &data_dir,
                 user.as_deref(),
                 group.as_deref(),
+                Some(&listener),
             )?;
             if !dry_run {
                 install_systemd_service(ServiceRole::Controller, &unit)?;
@@ -2311,6 +2401,12 @@ fn execute_controller_restore(
         println!("schema_version={}", archive.schema_version);
         println!("file_count={}", archive.files.len());
         println!("would_overwrite={existing_non_empty}");
+        eprintln!(
+            "{}",
+            format_warning_message(
+                "This backup cannot recover job output stored by the Controller after the backup was taken and removed from the Agent after it verified a signed storage receipt."
+            )
+        );
         return Ok(());
     }
     if existing_non_empty && !force {
@@ -2909,6 +3005,8 @@ fn execute_agent(command: AgentCommand) -> Result<(), CliError> {
         AgentSubcommand::Start {
             data_dir,
             once,
+            openbao_config,
+            storage,
             heartbeat_interval_seconds,
             facts_interval_seconds,
             metrics_interval_seconds,
@@ -2916,6 +3014,7 @@ fn execute_agent(command: AgentCommand) -> Result<(), CliError> {
             log_upload_interval_seconds,
             max_reconnect_attempts,
         } => {
+            let storage_protection = storage.settings()?;
             let path = agent_dir(&data_dir).join("agent.conf");
             if !path.exists() {
                 return Err(CliError::Io(std::io::Error::new(
@@ -2946,8 +3045,16 @@ fn execute_agent(command: AgentCommand) -> Result<(), CliError> {
             }
             let config = read_agent_config(&path)?;
             warn_if_insecure_http_url(&config.url);
-            run_agent_session_loop(
+            let secret_provider = openbao_config
+                .as_deref()
+                .map(fleet_agent::openbao_bootstrap::OpenBaoBootstrap::load)
+                .transpose()
+                .map_err(|error| CliError::Http(error.to_string()))?
+                .map(Arc::new);
+            run_agent_session_loop_with_secret_provider(
                 &config,
+                secret_provider,
+                storage_protection,
                 AgentHeartbeatOptions {
                     once,
                     heartbeat_interval: Duration::from_secs(heartbeat_interval_seconds),
@@ -2975,6 +3082,7 @@ fn execute_agent(command: AgentCommand) -> Result<(), CliError> {
                 &data_dir,
                 user.as_deref(),
                 group.as_deref(),
+                None,
             )?;
             if !dry_run {
                 install_systemd_service(ServiceRole::Agent, &unit)?;
@@ -3788,7 +3896,7 @@ fn execute_apply(command: ApplyCommand) -> Result<(), CliError> {
     let body = fs::read_to_string(command.file)?;
     let runbook = fleet_domain::parse_runbook_document(&body)
         .map_err(|error| CliError::Http(format!("invalid runbook: {error}")))?;
-    let plan = fleet_runner::build_runbook_execution_plan(
+    let plan = fleet_runner::build_runbook_validation_plan(
         &runbook,
         fleet_runner::LinuxPackageManager::Apt,
     )
@@ -4078,6 +4186,7 @@ fn execute_demo(command: DemoCommand) -> Result<(), CliError> {
     let handle = std::thread::spawn(move || {
         fleet_controller::start_controller_server_until(
             fleet_controller::ControllerServerConfig {
+                storage_protection: Default::default(),
                 host: "127.0.0.1".to_owned(),
                 port,
                 external_url: Some(format!("http://127.0.0.1:{port}")),
@@ -4091,23 +4200,43 @@ fn execute_demo(command: DemoCommand) -> Result<(), CliError> {
             move || thread_shutdown.load(Ordering::SeqCst),
         )
     });
-    let _guard = DemoGuard {
+    let mut guard = DemoGuard {
         data_dir: data_dir.clone(),
         keep_temp: command.keep_temp,
         shutdown,
         handle: Some(handle),
+        agent_stop: Arc::new(AtomicBool::new(false)),
+        agent_handle: None,
     };
 
     wait_for_controller_health(port)?;
     let controller_url = format!("http://127.0.0.1:{port}");
     let agent_config = enroll_demo_agent(&data_dir, &controller_url, &enroll_token)?;
     create_demo_command_job(port, &admin_token)?;
-    run_agent_heartbeat_once(&agent_config, true)?;
+    let agent_stop = Arc::clone(&guard.agent_stop);
+    guard.agent_handle = Some(std::thread::spawn(move || {
+        let mut runtime = agent_session_runtime(&agent_config, Default::default())?;
+        let options = AgentHeartbeatOptions {
+            once: true,
+            heartbeat_interval: Duration::from_secs(1),
+            facts_interval: Duration::from_secs(30),
+            metrics_interval: Duration::from_secs(15),
+            log_upload: AgentLogUploadOptions {
+                enabled: true,
+                interval: Duration::from_secs(30),
+            },
+            max_reconnect_attempts: 0,
+        };
+        run_agent_session_once_until(&agent_config, options, &mut runtime, || {
+            agent_stop.load(Ordering::SeqCst)
+        })
+    }));
     let output = wait_for_demo_output(
         || http_get(port, "/api/jobs/job-demo-1/output", Some(&admin_token)),
         std::thread::sleep,
         Duration::from_secs(5),
     )?;
+    guard.finish_agent()?;
     let rendered_output = render_job_output_api_for_cli(&output)?;
 
     println!("demo controller: {controller_url}");
@@ -4327,10 +4456,25 @@ struct DemoGuard {
     keep_temp: bool,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<(), fleet_controller::ControllerError>>>,
+    agent_stop: Arc<AtomicBool>,
+    agent_handle: Option<JoinHandle<Result<AgentSessionEnd, CliError>>>,
+}
+
+impl DemoGuard {
+    fn finish_agent(&mut self) -> Result<(), CliError> {
+        self.agent_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.agent_handle.take() {
+            handle
+                .join()
+                .map_err(|_| CliError::Http("demo Agent worker failed".to_owned()))??;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DemoGuard {
     fn drop(&mut self) {
+        let _ = self.finish_agent();
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -4390,12 +4534,59 @@ fn resolve_service_binary(binary: Option<PathBuf>) -> Result<PathBuf, CliError> 
     Ok(path)
 }
 
+// systemd interprets specifiers and environment references even in quoted arguments.
+fn checked_unit_arg(value: &Path) -> Result<String, CliError> {
+    let text = value.to_str().ok_or(CliError::InvalidServiceArgument)?;
+    if text.contains(['%', '$']) || text.chars().any(char::is_control) {
+        return Err(CliError::InvalidServiceArgument);
+    }
+    Ok(systemd_arg(value))
+}
+
+impl ControllerServiceListener {
+    fn append_args(&self, args: &mut String) -> Result<(), CliError> {
+        if let Some(host) = &self.host {
+            if host.is_empty() || host.chars().any(char::is_whitespace) || host.starts_with('-') {
+                return Err(CliError::InvalidServiceArgument);
+            }
+            args.push_str(&format!(" --host {}", checked_unit_arg(Path::new(host))?));
+        }
+        if let Some(port) = self.port {
+            args.push_str(&format!(" --port {port}"));
+        }
+        if let Some(url) = &self.external_url {
+            let origin = canonical_profile_url(url)?;
+            if self.tls_cert.is_some() && !origin.starts_with("https://") {
+                return Err(CliError::Http(
+                    "TLS controller external URL must start with https://".into(),
+                ));
+            }
+            args.push_str(&format!(
+                " --external-url {}",
+                checked_unit_arg(Path::new(&origin))?
+            ));
+        }
+        for (flag, path) in [("--tls-cert", &self.tls_cert), ("--tls-key", &self.tls_key)] {
+            if let Some(path) = path {
+                if !path.is_absolute() {
+                    return Err(CliError::Http(format!(
+                        "{flag} requires an absolute path for systemd"
+                    )));
+                }
+                args.push_str(&format!(" {flag} {}", checked_unit_arg(path)?));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn render_service_unit(
     role: ServiceRole,
     binary: &Path,
     data_dir: &Path,
     user: Option<&str>,
     group: Option<&str>,
+    listener: Option<&ControllerServiceListener>,
 ) -> Result<String, CliError> {
     if !binary.is_absolute() {
         return Err(CliError::ServiceBinaryMustBeAbsolute(binary.to_path_buf()));
@@ -4403,19 +4594,25 @@ fn render_service_unit(
     validate_service_account(user)?;
     validate_service_account(group)?;
 
-    let (description, role_args) = match role {
+    let (description, mut role_args) = match role {
         ServiceRole::Controller => (
             "Sponzey Fleet Controller",
-            format!("controller start --data-dir {}", systemd_arg(data_dir)),
+            format!(
+                "controller start --data-dir {}",
+                checked_unit_arg(data_dir)?
+            ),
         ),
         ServiceRole::Agent => (
             "Sponzey Fleet Agent",
-            format!("agent start --data-dir {}", systemd_arg(data_dir)),
+            format!("agent start --data-dir {}", checked_unit_arg(data_dir)?),
         ),
     };
+    if let Some(listener) = listener {
+        listener.append_args(&mut role_args)?;
+    }
     let mut unit = format!(
         "[Unit]\nDescription={description}\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} {role_args}\nRestart=on-failure\n",
-        systemd_arg(binary)
+        checked_unit_arg(binary)?
     );
     if let Some(user) = user {
         unit.push_str(&format!("User={user}\n"));
@@ -4797,7 +4994,7 @@ fn enroll_agent_via_controller(
 fn controller_identity_via_controller(
     url: &str,
     tls_ca_cert: Option<&Path>,
-) -> Result<fleet_controller::ControllerIdentityResponse, CliError> {
+) -> Result<agent_peer::ControllerPeerIdentity, CliError> {
     let endpoint = parse_controller_url(url)?;
     let identity_url = endpoint.api_url("/api/controller/identity");
     let response = reqwest_client(tls_ca_cert)?
@@ -4818,9 +5015,18 @@ fn controller_identity_via_controller(
             status.canonical_reason().unwrap_or("request failed")
         )));
     }
+    let mut body = String::new();
     response
-        .json()
-        .map_err(|error| CliError::Http(error.to_string()))
+        .take(65_537)
+        .read_to_string(&mut body)
+        .map_err(|_| CliError::Http("controller identity response unavailable".to_owned()))?;
+    if body.len() > 65_536 {
+        return Err(CliError::Http(
+            "controller identity response exceeds limit".to_owned(),
+        ));
+    }
+    agent_peer::parse_identity(&body)
+        .map_err(|_| CliError::Http("invalid controller identity response".to_owned()))
 }
 
 fn http_request_error_message(action: &str, url: &str, error: &dyn StdError) -> String {
@@ -5267,7 +5473,7 @@ fn write_agent_controller_trust_bundle_sidecar(
 
 fn validate_pinned_controller_identity(
     config: &LocalAgentConfig,
-    identity: &fleet_controller::ControllerIdentityResponse,
+    identity: &agent_peer::ControllerPeerIdentity,
 ) -> Result<(), CliError> {
     let observed_fingerprint = controller_signing_fingerprint(identity);
     if observed_fingerprint != config.controller_fingerprint {
@@ -5279,7 +5485,7 @@ fn validate_pinned_controller_identity(
     Ok(())
 }
 
-fn controller_signing_fingerprint(identity: &fleet_controller::ControllerIdentityResponse) -> &str {
+fn controller_signing_fingerprint(identity: &agent_peer::ControllerPeerIdentity) -> &str {
     if identity.controller_signing_fingerprint.is_empty() {
         &identity.controller_fingerprint
     } else {
@@ -5287,7 +5493,7 @@ fn controller_signing_fingerprint(identity: &fleet_controller::ControllerIdentit
     }
 }
 
-fn controller_signing_public_key(identity: &fleet_controller::ControllerIdentityResponse) -> &str {
+fn controller_signing_public_key(identity: &agent_peer::ControllerPeerIdentity) -> &str {
     if identity.controller_signing_public_key.is_empty() {
         &identity.controller_public_key
     } else {
@@ -5315,11 +5521,14 @@ enum AgentSessionInbound {
     Closed,
 }
 
-fn run_agent_session_loop(
+fn run_agent_session_loop_with_secret_provider(
     config: &LocalAgentConfig,
+    secret_provider: Option<Arc<fleet_agent::openbao_bootstrap::OpenBaoBootstrap>>,
+    storage_protection: fleet_application::storage_observation::StorageProtectionSettings,
     options: AgentHeartbeatOptions,
 ) -> Result<(), CliError> {
-    let mut session_runtime = agent_session_runtime(config)?;
+    let mut session_runtime = agent_session_runtime(config, storage_protection)?;
+    session_runtime.task_state.secret_provider = secret_provider;
     run_agent_session_loop_with_state(
         &mut session_runtime,
         options,
@@ -5472,73 +5681,65 @@ fn reconnect_backoff(attempt: u32) -> Duration {
     Duration::from_secs(2_u64.saturating_pow(attempt.min(5)))
 }
 
-fn run_agent_heartbeat_once(
-    config: &LocalAgentConfig,
-    upload_agent_log: bool,
-) -> Result<(), CliError> {
-    let identity = controller_identity_via_controller(&config.url, config.tls_ca_cert.as_deref())?;
-    validate_pinned_controller_identity(config, &identity)?;
-    let endpoint = parse_controller_url(&config.url)?;
-    let ws_url = endpoint.websocket_url("/api/agents/ws");
-    let (mut socket, _) =
-        connect_agent_websocket(&ws_url, &endpoint, config.tls_ca_cert.as_deref())?;
-    let correlation_id = prefixed_ulid("corr")?;
-    let _delivery_identity = perform_agent_session_handshake(&mut socket, config, &correlation_id)?;
-    set_agent_socket_read_timeout(&mut socket, Some(Duration::from_secs(10)))?;
-
-    let heartbeat = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.clone(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::Heartbeat {
-            agent_id: config.agent_id.clone(),
-            status: "online".to_owned(),
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&heartbeat)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-
-    send_wire_message_to_socket(
-        &mut socket,
-        &agent_capability_snapshot_message(config, &correlation_id)?,
-    )?;
-    send_facts_snapshot(&mut socket, config, &correlation_id)?;
-    send_metrics_snapshot(&mut socket, config, &correlation_id)?;
-    if upload_agent_log {
-        send_agent_log_chunk(
-            &mut socket,
-            config,
-            &correlation_id,
-            &agent_operational_log_line(config),
-        )?;
-    }
-    read_and_handle_task_assignment(
-        &mut socket,
-        config,
-        controller_signing_public_key(&identity),
-        &correlation_id,
-    )?;
-
-    Ok(())
-}
-
 type AgentWebSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
 type AgentOutboundQueue =
     Arc<Mutex<fleet_agent::AgentSessionSupervisor<fleet_protocol::WireMessage>>>;
 
 #[derive(Default)]
 struct AgentTaskRuntimeState {
-    current_task_id: Mutex<Option<String>>,
+    current_task: Mutex<Option<AgentTaskRuntimeOwner>>,
     cancel_requested: AtomicBool,
+}
+
+struct AgentTaskRuntimeOwner {
+    task_id_digest: fleet_domain::delivery::ReportDigest,
+    delivery_digest: Option<fleet_domain::delivery::ReportDigest>,
+    active: bool,
+}
+
+enum AgentTaskDeliveryMatch {
+    DifferentTask,
+    Exact,
+    Conflict,
+}
+
+fn runtime_task_id_digest(task_id: &str) -> fleet_domain::delivery::ReportDigest {
+    let mut hash = Sha256::new();
+    hash.update(b"fleet:runtime-task-id:v1\0");
+    hash.update(task_id.as_bytes());
+    fleet_domain::delivery::ReportDigest(hash.finalize().into())
+}
+
+/// Streams all known envelope/input fields into a purpose-separated transient
+/// digest. It retains no raw body and is not signature or execution authority.
+fn agent_task_delivery_digest(
+    envelope: &fleet_protocol::SignedTaskEnvelopeWire,
+    task: &fleet_protocol::TaskWire,
+) -> Result<fleet_domain::delivery::ReportDigest, CliError> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    writer.0.update(b"fleet:runtime-task-delivery:v1\0");
+    serde_json::to_writer(&mut writer, &(envelope, task))
+        .map_err(|_| CliError::Http("task delivery identity encoding failed".into()))?;
+    Ok(fleet_domain::delivery::ReportDigest(
+        writer.0.finalize().into(),
+    ))
 }
 
 #[derive(Clone)]
 struct AgentTaskSessionState {
+    storage: Arc<agent_storage::AgentStorageRuntime>,
+    controller_storage_guard_supported: Arc<AtomicBool>,
+    secret_provider: Option<Arc<fleet_agent::openbao_bootstrap::OpenBaoBootstrap>>,
     busy: Arc<AtomicBool>,
     runtime: Arc<AgentTaskRuntimeState>,
     replay_guard: Arc<Mutex<fleet_runner::NonceReplayGuard>>,
@@ -5556,10 +5757,8 @@ struct AgentSessionRuntime {
 }
 
 struct AgentTaskExecutionSession<'a> {
-    outbound_sender: &'a AgentOutboundQueue,
     config: &'a LocalAgentConfig,
     controller_public_key: &'a str,
-    correlation_id: &'a str,
     task_state: &'a AgentTaskSessionState,
     journal_client: &'a fleet_agent::journal_worker::JournalClient,
     controller_namespace: &'a str,
@@ -5572,22 +5771,63 @@ struct AgentControllerSigningTrustBundleUpdateOutcome {
 }
 
 impl AgentTaskRuntimeState {
+    #[cfg(test)]
     fn start_task(&self, task_id: &str) -> Result<(), CliError> {
+        self.start_owned_task(task_id, None)
+    }
+
+    fn start_owned_task(
+        &self,
+        task_id: &str,
+        delivery_digest: Option<fleet_domain::delivery::ReportDigest>,
+    ) -> Result<(), CliError> {
+        let task_id_digest = runtime_task_id_digest(task_id);
         let mut current = self
-            .current_task_id
+            .current_task
             .lock()
             .map_err(|_| CliError::Http("agent task runtime lock poisoned".to_owned()))?;
-        *current = Some(task_id.to_owned());
+        *current = Some(AgentTaskRuntimeOwner {
+            task_id_digest,
+            delivery_digest,
+            active: true,
+        });
         self.cancel_requested.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    fn request_cancel(&self, task_id: &str) -> Result<bool, CliError> {
+    fn classify_delivery(
+        &self,
+        task_id: &str,
+        digest: fleet_domain::delivery::ReportDigest,
+    ) -> Result<AgentTaskDeliveryMatch, CliError> {
+        let task_id_digest = runtime_task_id_digest(task_id);
         let current = self
-            .current_task_id
+            .current_task
+            .lock()
+            .map_err(|_| CliError::Http("agent task runtime lock poisoned".into()))?;
+        let Some(owner) = current
+            .as_ref()
+            .filter(|owner| owner.task_id_digest == task_id_digest)
+        else {
+            return Ok(AgentTaskDeliveryMatch::DifferentTask);
+        };
+        Ok(match owner.delivery_digest {
+            Some(existing) if existing == digest => AgentTaskDeliveryMatch::Exact,
+            Some(_) => AgentTaskDeliveryMatch::Conflict,
+            None => AgentTaskDeliveryMatch::DifferentTask,
+        })
+    }
+
+    fn request_cancel(&self, task_id: &str) -> Result<bool, CliError> {
+        let task_id_digest = runtime_task_id_digest(task_id);
+        let current = self
+            .current_task
             .lock()
             .map_err(|_| CliError::Http("agent task runtime lock poisoned".to_owned()))?;
-        if current.as_deref() == Some(task_id) {
+        if current
+            .as_ref()
+            .is_some_and(|owner| owner.active && owner.task_id_digest == task_id_digest)
+        {
             self.cancel_requested.store(true, Ordering::SeqCst);
             Ok(true)
         } else {
@@ -5599,17 +5839,28 @@ impl AgentTaskRuntimeState {
         if !self.cancel_requested.load(Ordering::SeqCst) {
             return false;
         }
-        self.current_task_id
+        let task_id_digest = runtime_task_id_digest(task_id);
+        self.current_task
             .lock()
-            .map(|current| current.as_deref() == Some(task_id))
+            .map(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|owner| owner.active && owner.task_id_digest == task_id_digest)
+            })
             .unwrap_or(false)
     }
 
     fn finish_task(&self, task_id: &str) {
-        if let Ok(mut current) = self.current_task_id.lock()
-            && current.as_deref() == Some(task_id)
+        let task_id_digest = runtime_task_id_digest(task_id);
+        if let Ok(mut current) = self.current_task.lock()
+            && let Some(owner) = current
+                .as_mut()
+                .filter(|owner| owner.task_id_digest == task_id_digest)
         {
-            *current = None;
+            // Retain only this bounded identity across the busy-flag handoff.
+            // This prevents a final redelivery from becoming an AgentBusy report
+            // between owner exit and busy=false. The next owner replaces it.
+            owner.active = false;
             self.cancel_requested.store(false, Ordering::SeqCst);
         }
     }
@@ -5644,20 +5895,43 @@ fn apply_agent_controller_signing_trust_bundle_update(
     })
 }
 
-fn agent_task_session_state(config: &LocalAgentConfig) -> Result<AgentTaskSessionState, CliError> {
-    Ok(AgentTaskSessionState {
+fn agent_task_session_state(
+    config: &LocalAgentConfig,
+    storage_protection: fleet_application::storage_observation::StorageProtectionSettings,
+) -> Result<AgentTaskSessionState, CliError> {
+    let journal_client = Arc::new(Mutex::new(None));
+    let storage = Arc::new(agent_storage::AgentStorageRuntime::new(
+        config.delivery_journal_path.clone(),
+        config.replay_store_path.clone(),
+        storage_protection,
+        Arc::clone(&journal_client),
+    )?);
+    let state = AgentTaskSessionState {
+        storage,
+        controller_storage_guard_supported: Arc::new(AtomicBool::new(false)),
+        secret_provider: None,
         busy: Arc::new(AtomicBool::new(false)),
         runtime: Arc::new(AgentTaskRuntimeState::default()),
         replay_guard: Arc::new(Mutex::new(agent_nonce_replay_guard(config)?)),
         controller_trust_bundle: Arc::new(Mutex::new(config.controller_trust_bundle.clone())),
-        journal_client: Arc::new(Mutex::new(None)),
+        journal_client,
         delivery_identity: Arc::new(Mutex::new(None)),
-    })
+    };
+    tracing::info!(
+        storage_block_bytes = state.storage.settings().admission_policy().block_bytes(),
+        storage_warn_bytes = state.storage.settings().admission_policy().warn_bytes(),
+        initial_observation_available = state.storage.client().latest().ok().flatten().is_some(),
+        "agent_storage_observer_started"
+    );
+    Ok(state)
 }
 
-fn agent_session_runtime(config: &LocalAgentConfig) -> Result<AgentSessionRuntime, CliError> {
+fn agent_session_runtime(
+    config: &LocalAgentConfig,
+    storage_protection: fleet_application::storage_observation::StorageProtectionSettings,
+) -> Result<AgentSessionRuntime, CliError> {
     Ok(AgentSessionRuntime {
-        task_state: agent_task_session_state(config)?,
+        task_state: agent_task_session_state(config, storage_protection)?,
         connection: fleet_agent::AgentSessionSupervisor::new(0),
         outbound_queue: Arc::new(Mutex::new(fleet_agent::AgentSessionSupervisor::new(
             AGENT_SESSION_OUTBOUND_QUEUE_CAPACITY,
@@ -5706,6 +5980,7 @@ fn ensure_agent_journal_worker(
         let worker =
             fleet_agent::journal_worker::JournalWorker::spawn(repository, capacity, limits)
                 .map_err(|error| CliError::Http(error.to_string()))?;
+        agent_secret_cleanup::recover(&worker.client())?;
         runtime.journal_namespace = Some(delivery_identity.namespace.clone());
         runtime.journal_worker = Some(worker);
     }
@@ -5822,12 +6097,29 @@ fn run_agent_session_once(
     options: AgentHeartbeatOptions,
     runtime: &mut AgentSessionRuntime,
 ) -> Result<AgentSessionEnd, CliError> {
+    run_agent_session_once_until(config, options, runtime, || false)
+}
+
+fn run_agent_session_once_until(
+    config: &LocalAgentConfig,
+    options: AgentHeartbeatOptions,
+    runtime: &mut AgentSessionRuntime,
+    should_stop: impl FnMut() -> bool,
+) -> Result<AgentSessionEnd, CliError> {
+    runtime
+        .task_state
+        .controller_storage_guard_supported
+        .store(false, Ordering::SeqCst);
     runtime
         .connection
         .begin_connect()
         .map_err(|_| CliError::Http("invalid agent session connection transition".to_owned()))?;
-    let result = run_agent_session_connected_once(config, options, runtime);
+    let result = run_agent_session_connected_once(config, options, runtime, should_stop);
     runtime.connection.connection_lost();
+    runtime
+        .task_state
+        .controller_storage_guard_supported
+        .store(false, Ordering::SeqCst);
     result
 }
 
@@ -5835,6 +6127,7 @@ fn run_agent_session_connected_once(
     config: &LocalAgentConfig,
     options: AgentHeartbeatOptions,
     runtime: &mut AgentSessionRuntime,
+    mut should_stop: impl FnMut() -> bool,
 ) -> Result<AgentSessionEnd, CliError> {
     let identity = controller_identity_via_controller(&config.url, config.tls_ca_cert.as_deref())?;
     validate_pinned_controller_identity(config, &identity)?;
@@ -5852,12 +6145,17 @@ fn run_agent_session_connected_once(
     runtime.connection.mark_authenticated().map_err(|_| {
         CliError::Http("invalid agent session authentication transition".to_owned())
     })?;
+    runtime
+        .task_state
+        .controller_storage_guard_supported
+        .store(identity.storage_guard_supported(), Ordering::SeqCst);
 
     enqueue_initial_agent_session_messages(
         &runtime.outbound_queue,
         config,
         &correlation_id,
         options,
+        &runtime.task_state.storage,
     )?;
 
     let mut last_heartbeat = Instant::now();
@@ -5870,6 +6168,12 @@ fn run_agent_session_connected_once(
     };
 
     loop {
+        // The bounded demo owner stops only after the existing task owner exits.
+        // Its process timeout remains responsible for any in-flight child.
+        if should_stop() && !runtime.task_state.busy.load(Ordering::SeqCst) {
+            let _ = socket.close(None);
+            return Ok(AgentSessionEnd::ControllerClosed);
+        }
         report_delivery.drive(&mut socket, config, &correlation_id)?;
         flush_agent_outbound_queue(&mut socket, &runtime.outbound_queue)?;
 
@@ -5913,6 +6217,7 @@ fn run_agent_session_connected_once(
             config,
             &correlation_id,
             actions,
+            &runtime.task_state.storage,
         )?;
         if actions.heartbeat {
             last_heartbeat = now;
@@ -5936,6 +6241,7 @@ fn enqueue_agent_session_tick_messages(
     config: &LocalAgentConfig,
     correlation_id: &str,
     actions: AgentSessionTickActions,
+    storage: &agent_storage::AgentStorageRuntime,
 ) -> Result<(), CliError> {
     if actions.heartbeat {
         enqueue_wire_message(
@@ -5952,7 +6258,7 @@ fn enqueue_agent_session_tick_messages(
     if actions.metrics {
         enqueue_wire_message(
             outbound_sender,
-            agent_metrics_snapshot_message(config, correlation_id)?,
+            guarded_agent_metrics_snapshot_message(config, correlation_id, storage)?,
         )?;
     }
     if actions.log {
@@ -6050,6 +6356,7 @@ fn enqueue_initial_agent_session_messages(
     config: &LocalAgentConfig,
     correlation_id: &str,
     options: AgentHeartbeatOptions,
+    storage: &agent_storage::AgentStorageRuntime,
 ) -> Result<(), CliError> {
     enqueue_wire_message(
         outbound_sender,
@@ -6065,7 +6372,7 @@ fn enqueue_initial_agent_session_messages(
     )?;
     enqueue_wire_message(
         outbound_sender,
-        agent_metrics_snapshot_message(config, correlation_id)?,
+        guarded_agent_metrics_snapshot_message(config, correlation_id, storage)?,
     )?;
     if options.log_upload.enabled {
         enqueue_wire_message(
@@ -6238,6 +6545,24 @@ fn handle_agent_session_message(
         }
         _ => return Ok(()),
     };
+    let delivery_digest = agent_task_delivery_digest(&envelope, &task)?;
+    match task_state
+        .runtime
+        .classify_delivery(&envelope.task_id, delivery_digest)?
+    {
+        AgentTaskDeliveryMatch::Exact => return Ok(()),
+        AgentTaskDeliveryMatch::Conflict => {
+            send_agent_security_event_queue(
+                outbound_sender,
+                config,
+                correlation_id,
+                "task_delivery_conflict",
+                "task delivery conflicts with an existing runtime owner",
+            )?;
+            return Ok(());
+        }
+        AgentTaskDeliveryMatch::DifferentTask => {}
+    }
     if task_state.busy.swap(true, Ordering::SeqCst) {
         let journal_client = task_state
             .journal_client
@@ -6284,7 +6609,10 @@ fn handle_agent_session_message(
             return Err(error);
         }
     };
-    if let Err(error) = task_state.runtime.start_task(&envelope.task_id) {
+    if let Err(error) = task_state
+        .runtime
+        .start_owned_task(&envelope.task_id, Some(delivery_digest))
+    {
         task_state.busy.store(false, Ordering::SeqCst);
         return Err(error);
     }
@@ -6299,21 +6627,24 @@ fn handle_agent_session_message(
     let worker_task_id = envelope.task_id.clone();
     thread::spawn(move || {
         let session = AgentTaskExecutionSession {
-            outbound_sender: &worker_sender,
             config: &worker_config,
             controller_public_key: &worker_public_key,
-            correlation_id: &worker_correlation_id,
             task_state: &worker_task_state,
             journal_client: &worker_journal_client,
             controller_namespace: &worker_delivery_namespace,
         };
         if let Err(error) = handle_task_assignment_with_queue(&session, envelope, task) {
+            let action = if matches!(&error, CliError::TaskDeliveryConflict) {
+                "task_delivery_conflict"
+            } else {
+                "task_worker_failed"
+            };
             let _ = enqueue_wire_message(
                 &worker_sender,
                 agent_security_event_message(
                     &worker_config,
                     &worker_correlation_id,
-                    "task_worker_failed",
+                    action,
                     &error.to_string(),
                 )
                 .unwrap_or_else(|_| {
@@ -6324,7 +6655,7 @@ fn handle_agent_session_message(
                         epoch_millis() as u64,
                         fleet_protocol::WirePayload::SecurityEvent {
                             agent_id: worker_config.agent_id.clone(),
-                            action: "task_worker_failed".to_owned(),
+                            action: action.to_owned(),
                             detail: "task worker failed".to_owned(),
                         },
                     )
@@ -6439,6 +6770,7 @@ fn agent_capability_names(probe: &AgentCapabilityProbe) -> Vec<String> {
         "command_execution".to_owned(),
         "drift_check".to_owned(),
         "runbook_execution".to_owned(),
+        "file_copy".to_owned(),
     ];
     if probe.package_manager.is_some() {
         capabilities.push("package_install".to_owned());
@@ -6487,9 +6819,28 @@ fn agent_facts_snapshot_message(
     ))
 }
 
+#[cfg(test)]
 fn agent_metrics_snapshot_message(
     config: &LocalAgentConfig,
     correlation_id: &str,
+) -> Result<fleet_protocol::WireMessage, CliError> {
+    agent_metrics_message(config, correlation_id, collect_local_metrics())
+}
+
+fn guarded_agent_metrics_snapshot_message(
+    config: &LocalAgentConfig,
+    correlation_id: &str,
+    storage: &agent_storage::AgentStorageRuntime,
+) -> Result<fleet_protocol::WireMessage, CliError> {
+    let mut metrics = collect_local_metrics();
+    metrics["fleet_storage"] = agent_storage_metadata::metadata(storage);
+    agent_metrics_message(config, correlation_id, metrics)
+}
+
+fn agent_metrics_message(
+    config: &LocalAgentConfig,
+    correlation_id: &str,
+    metrics: serde_json::Value,
 ) -> Result<fleet_protocol::WireMessage, CliError> {
     Ok(fleet_protocol::WireMessage::new(
         prefixed_ulid("msg")?,
@@ -6498,7 +6849,7 @@ fn agent_metrics_snapshot_message(
         epoch_millis() as u64,
         fleet_protocol::WirePayload::MetricsSnapshot {
             agent_id: config.agent_id.clone(),
-            body: collect_local_metrics().to_string(),
+            body: metrics.to_string(),
         },
     ))
 }
@@ -6585,86 +6936,11 @@ fn agent_security_event_message(
     ))
 }
 
-fn send_agent_log_chunk(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    line: &str,
-) -> Result<(), CliError> {
-    let message = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::LogChunk {
-            agent_id: config.agent_id.clone(),
-            line: redact_and_truncate_log_line(line),
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&message)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    Ok(())
-}
-
 fn agent_operational_log_line(config: &LocalAgentConfig) -> String {
     format!(
         "level=info event=agent_heartbeat_completed agent_id={} status=online",
         config.agent_id
     )
-}
-
-fn send_facts_snapshot(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-) -> Result<(), CliError> {
-    let body = collect_local_facts().to_string();
-    let message = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::FactsSnapshot {
-            agent_id: config.agent_id.clone(),
-            body,
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&message)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    Ok(())
-}
-
-fn send_metrics_snapshot(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-) -> Result<(), CliError> {
-    let body = collect_local_metrics().to_string();
-    let message = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::MetricsSnapshot {
-            agent_id: config.agent_id.clone(),
-            body,
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&message)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    Ok(())
 }
 
 fn collect_local_facts() -> serde_json::Value {
@@ -7184,90 +7460,31 @@ fn linux_proc_process_count(path: &str) -> Option<usize> {
     )
 }
 
-fn read_and_handle_task_assignment(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    controller_public_key: &str,
-    correlation_id: &str,
-) -> Result<(), CliError> {
-    let message = match socket.read() {
-        Ok(message) => message,
-        Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-            return Ok(());
-        }
-        Err(error) => return Err(CliError::Http(error.to_string())),
-    };
-    if message.is_close() {
-        return Ok(());
-    }
-    let body = message
-        .to_text()
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    let message =
-        fleet_protocol::decode_message(body).map_err(|error| CliError::Http(error.to_string()))?;
-    let fleet_protocol::WirePayload::TaskAssignment { envelope, task } = message.payload else {
-        return Ok(());
-    };
-    let envelope = task_envelope_from_wire(envelope)?;
-    let trust_bundle = legacy_controller_signing_trust_bundle(config, controller_public_key)?;
-    let verifier = ControllerSignatureVerifier;
-    let agent_id = fleet_domain::AgentId::new(config.agent_id.clone())
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    let mut replay_guard = match agent_nonce_replay_guard(config) {
-        Ok(replay_guard) => replay_guard,
-        Err(error) => {
-            send_agent_task_rejected(
-                socket,
-                config,
-                correlation_id,
-                &envelope,
-                fleet_protocol::TaskRejectionReasonCode::InternalError,
-                &error.to_string(),
-            )?;
-            return Ok(());
-        }
-    };
-    if let Err(error) = fleet_runner::verify_signed_envelope_once_with_controller_trust(
-        &envelope,
-        &agent_id,
-        SystemTime::now(),
-        &trust_bundle,
-        None,
-        &verifier,
-        &mut replay_guard,
-    ) {
-        send_agent_task_rejected(
-            socket,
-            config,
-            correlation_id,
-            &envelope,
-            task_rejection_reason_from_runner_error(&error),
-            &error.to_string(),
-        )?;
-        return Ok(());
-    }
-    send_agent_task_ack(socket, config, correlation_id, &envelope)?;
-
-    match task {
-        fleet_protocol::TaskWire::Command(command) => {
-            run_signed_command_task(socket, config, correlation_id, &envelope, command)?;
-        }
-        fleet_protocol::TaskWire::DriftCheck(task) => {
-            run_signed_drift_check_task(socket, config, correlation_id, &envelope, task)?;
-        }
-        fleet_protocol::TaskWire::RunbookExecution(task) => {
-            run_signed_runbook_task(socket, config, correlation_id, &envelope, task)?;
-        }
-    }
-    Ok(())
-}
-
 fn handle_task_assignment_with_queue(
     session: &AgentTaskExecutionSession<'_>,
     envelope: fleet_protocol::SignedTaskEnvelopeWire,
     task: fleet_protocol::TaskWire,
 ) -> Result<(), CliError> {
     let envelope = task_envelope_from_wire(envelope)?;
+    // An exact retained durable owner is observation only. Final-receipt cleanup
+    // may release that row; the durable nonce barrier still prevents reexecution.
+    // This read grants no new execution and consumes no nonce.
+    let candidate =
+        agent_task_execution_record(session.controller_namespace, session.config, &envelope)?;
+    if let Some(existing) = session
+        .journal_client
+        .find_execution(&candidate.snapshot().final_report_key)
+        .and_then(|ticket| ticket.wait(AGENT_JOURNAL_COMMIT_TIMEOUT))
+        .map_err(|error| CliError::Http(error.to_string()))?
+    {
+        if existing.snapshot().envelope_digest == candidate.snapshot().envelope_digest
+            && existing.snapshot().nonce_digest == candidate.snapshot().nonce_digest
+            && task_assignment_matches_signature(&envelope, &task)
+        {
+            return Ok(());
+        }
+        return Err(CliError::TaskDeliveryConflict);
+    }
     let verification = verify_agent_task_envelope_once_with_session_trust(
         &envelope,
         session.config,
@@ -7281,6 +7498,28 @@ fn handle_task_assignment_with_queue(
             &envelope,
             task_rejection_reason_from_runner_error(&error),
             &error.to_string(),
+        )?;
+        return Ok(());
+    }
+    if !task_assignment_matches_signature(&envelope, &task) {
+        persist_agent_task_rejected_report(
+            session,
+            &envelope,
+            fleet_protocol::TaskRejectionReasonCode::InvalidSignature,
+            "task context or execution input does not match signed payload",
+        )?;
+        return Ok(());
+    }
+    if !session
+        .task_state
+        .controller_storage_guard_supported
+        .load(Ordering::SeqCst)
+    {
+        persist_agent_task_rejected_report(
+            session,
+            &envelope,
+            fleet_protocol::TaskRejectionReasonCode::LocalPolicy,
+            "controller storage guard profile unavailable",
         )?;
         return Ok(());
     }
@@ -7319,34 +7558,39 @@ fn handle_task_assignment_with_queue(
     Ok(())
 }
 
+fn task_assignment_matches_signature(
+    envelope: &fleet_domain::TaskEnvelope,
+    task: &fleet_protocol::TaskWire,
+) -> bool {
+    use fleet_domain::TaskSigningInput;
+    let input = match task {
+        fleet_protocol::TaskWire::Command(task) => TaskSigningInput::Command {
+            program: &task.program,
+            args: &task.args,
+            timeout: Duration::from_millis(task.timeout_ms),
+            max_output_bytes: task.max_output_bytes,
+        },
+        fleet_protocol::TaskWire::DriftCheck(task) => TaskSigningInput::DriftCheck {
+            policy_document: &task.policy_document,
+        },
+        fleet_protocol::TaskWire::RunbookExecution(task) => TaskSigningInput::RunbookExecution {
+            runbook_document: &task.runbook_document,
+            timeout: Duration::from_millis(task.timeout_ms),
+            confirmed_high_risk: task.confirmed_high_risk,
+        },
+    };
+    fleet_domain::task_signing_payload(envelope, input)
+        .is_ok_and(|expected| expected == envelope.payload_hash)
+}
+
 fn run_signed_command_task_queue(
     session: &AgentTaskExecutionSession<'_>,
     envelope: &fleet_domain::TaskEnvelope,
     command: fleet_protocol::CommandTaskWire,
 ) -> Result<(), CliError> {
-    use fleet_application::delivery::ExecutionAdmission;
-
-    let execution =
-        agent_task_execution_record(session.controller_namespace, session.config, envelope)?;
-    let admission = session
-        .journal_client
-        .admit(&execution)
-        .map_err(|error| CliError::Http(error.to_string()))?
-        .wait(AGENT_JOURNAL_COMMIT_TIMEOUT)
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    if admission == ExecutionAdmission::AlreadyRecorded {
-        // The existing execution record owns its durable final report. A new
-        // rejection could terminalize a still-dispatched Assignment ahead of
-        // that result, so replay the original reports without adding another event.
+    let Some(storage) = begin_guarded_agent_execution(session, envelope, None)? else {
         return Ok(());
-    }
-    let final_report_key = &execution.snapshot().final_report_key;
-    session
-        .journal_client
-        .start(final_report_key)
-        .map_err(|error| CliError::Http(error.to_string()))?
-        .wait(AGENT_JOURNAL_COMMIT_TIMEOUT)
-        .map_err(|error| CliError::Http(error.to_string()))?;
+    };
     persist_agent_task_ack_report(session, envelope)?;
     let mut spec = fleet_runner::CommandSpec::new(
         command.program,
@@ -7355,6 +7599,9 @@ fn run_signed_command_task_queue(
     );
     spec.max_output_bytes = command.max_output_bytes;
     persist_agent_task_started_report(session, envelope)?;
+    if !check_guarded_agent_first_effect(session, envelope, &*storage)? {
+        return Ok(());
+    }
     let mut streamed_any = false;
     let mut stdout_chunks = 0u64;
     let mut stderr_chunks = 0u64;
@@ -7427,6 +7674,92 @@ fn run_signed_command_task_queue(
     Ok(())
 }
 
+/// New durable ownership is required; existing exact owners add no new report.
+/// Physical observation occurs outside the journal owner. A timed-out commit is
+/// uncertain and is returned as an error, never converted to a fabricated final.
+fn begin_guarded_agent_execution(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    known_non_final: Option<fleet_domain::delivery::JournalUsage>,
+) -> Result<Option<Arc<dyn fleet_application::storage_admission::NewWorkStorageCheck>>, CliError> {
+    use fleet_agent::journal_worker::JournalWorkerError;
+    use fleet_application::delivery::{ExecutionAdmission, JournalError};
+    let storage = session.task_state.storage.prepare_admission();
+    let execution =
+        agent_task_execution_record(session.controller_namespace, session.config, envelope)?;
+    let admission = session
+        .journal_client
+        .admit_new(
+            &execution,
+            known_non_final.unwrap_or_default(),
+            Arc::clone(&storage),
+        )
+        .and_then(|ticket| ticket.wait(AGENT_JOURNAL_COMMIT_TIMEOUT));
+    match admission {
+        Ok(ExecutionAdmission::AlreadyRecorded) => return Ok(None),
+        Ok(ExecutionAdmission::New) => {}
+        Err(JournalWorkerError::Repository(JournalError::StoragePressure(error))) => {
+            persist_agent_task_rejected_report(
+                session,
+                envelope,
+                fleet_protocol::TaskRejectionReasonCode::LocalPolicy,
+                &error.to_string(),
+            )?;
+            return Ok(None);
+        }
+        Err(error) => return Err(CliError::Http(error.to_string())),
+    }
+    match session
+        .journal_client
+        .start_new(&execution.snapshot().final_report_key, Arc::clone(&storage))
+        .and_then(|ticket| ticket.wait(AGENT_JOURNAL_COMMIT_TIMEOUT))
+    {
+        Ok(()) => Ok(Some(storage)),
+        Err(JournalWorkerError::Repository(JournalError::StoragePressure(error))) => {
+            persist_guarded_agent_start_failure(session, envelope, &error.to_string())?;
+            Ok(None)
+        }
+        Err(error) => Err(CliError::Http(error.to_string())),
+    }
+}
+
+fn persist_guarded_agent_start_failure(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    reason: &str,
+) -> Result<(), CliError> {
+    persist_no_artifact_final_result_report(
+        session.journal_client,
+        session.controller_namespace,
+        session.config,
+        envelope,
+        AgentTaskResultReport::new(-1, fleet_protocol::TaskResultStatus::Failed, reason),
+    )
+    .map(|_| ())
+}
+
+/// Applies only before the first host effect. Started work does not consult this
+/// guard in its output/cancellation path or stop because capacity later changes.
+fn check_guarded_agent_first_effect(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+) -> Result<bool, CliError> {
+    let reason = if envelope.expires_at.is_expired_at(SystemTime::now()) {
+        Some("task_expired_before_execution".to_owned())
+    } else {
+        storage
+            .check_new_work()
+            .err()
+            .map(|error| error.to_string())
+    };
+    if let Some(reason) = reason {
+        persist_guarded_agent_start_failure(session, envelope, &reason)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn command_execution_result(
     result: Result<fleet_runner::CommandOutput, fleet_runner::RunnerError>,
 ) -> (
@@ -7486,6 +7819,20 @@ fn run_signed_drift_check_task_queue(
     envelope: &fleet_domain::TaskEnvelope,
     task: fleet_protocol::DriftCheckTaskWire,
 ) -> Result<(), CliError> {
+    run_signed_drift_check_task_queue_with_probe(
+        session,
+        envelope,
+        task,
+        &fleet_runner::LocalDriftProbe,
+    )
+}
+
+fn run_signed_drift_check_task_queue_with_probe(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    task: fleet_protocol::DriftCheckTaskWire,
+    probe: &impl fleet_runner::DriftProbe,
+) -> Result<(), CliError> {
     let config = session.config;
     let policy = match fleet_domain::parse_policy_document(&task.policy_document) {
         Ok(policy) => policy,
@@ -7504,8 +7851,30 @@ fn run_signed_drift_check_task_queue(
             return Ok(());
         }
     };
+    let storage = session.task_state.storage.prepare_admission();
+    if envelope.expires_at.is_expired_at(SystemTime::now()) {
+        persist_agent_task_rejected_report(
+            session,
+            envelope,
+            fleet_protocol::TaskRejectionReasonCode::Expired,
+            "task expired before execution",
+        )?;
+        return Ok(());
+    }
+    if let Err(error) = storage.check_new_work() {
+        persist_agent_task_rejected_report(
+            session,
+            envelope,
+            fleet_protocol::TaskRejectionReasonCode::LocalPolicy,
+            &error.to_string(),
+        )?;
+        return Ok(());
+    }
     persist_agent_task_started_report(session, envelope)?;
-    let report = fleet_runner::evaluate_policy_drift(&policy, &fleet_runner::LocalDriftProbe);
+    if !check_guarded_agent_first_effect(session, envelope, &*storage)? {
+        return Ok(());
+    }
+    let report = fleet_runner::evaluate_policy_drift(&policy, probe);
     persist_agent_drift_evidence_report(
         session.journal_client,
         session.controller_namespace,
@@ -7577,6 +7946,7 @@ fn drift_status_to_wire(
     }
 }
 
+#[cfg(test)]
 fn drift_report_payload_for_envelope(
     agent_id: &str,
     envelope: &fleet_domain::TaskEnvelope,
@@ -7600,16 +7970,67 @@ fn run_signed_runbook_task_queue(
     task: fleet_protocol::RunbookExecutionTaskWire,
 ) -> Result<(), CliError> {
     run_signed_runbook_task_queue_with_executor(session, envelope, task, |plan, options| {
-        fleet_runner::execute_runbook_execution_plan_with_hooks(
-            plan,
-            options,
-            runbook_command_runner,
-            fleet_runner::copy_file_atomic,
-            fleet_runner::check_tcp_port,
-            fleet_runner::check_local_process,
-            collect_runbook_snapshot,
-        )
+        execute_agent_runbook_plan(session, envelope, plan, options)
     })
+}
+
+fn execute_agent_runbook_plan(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    plan: &fleet_runner::RunbookExecutionPlan,
+    options: fleet_runner::RunbookExecutionOptions,
+) -> Result<fleet_runner::RunbookExecutionReport, fleet_runner::RunnerError> {
+    let secret_plan = plan.steps.iter().any(|step| match &step.action {
+        fleet_runner::RunbookExecutionAction::FileCopy(spec) => spec.sensitive,
+        fleet_runner::RunbookExecutionAction::SecretTemplatePreview => true,
+        _ => false,
+    });
+    let should_cancel = || {
+        secret_plan
+            && session
+                .task_state
+                .runtime
+                .should_cancel(envelope.task_id.as_str())
+    };
+    let before_effect = || {
+        if should_cancel() {
+            Err(fleet_runner::PrimitiveError::SecretPreparation(
+                fleet_domain::secret_preparation::SecretPreparationFailure::Cancelled,
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    fleet_runner::execute_runbook_execution_plan_with_hooks(
+        plan,
+        options,
+        |command, spec| {
+            before_effect()?;
+            let mut spec = spec.clone();
+            spec.program = command.program.clone();
+            spec.args = command.args.clone();
+            fleet_runner::run_command_with_cancel(spec, should_cancel)
+        },
+        |spec| {
+            before_effect()?;
+            agent_secret_cleanup::copy_file_with(session.journal_client, spec, |spec| {
+                before_effect()?;
+                fleet_runner::copy_file_atomic(spec)
+            })
+        },
+        |spec| {
+            before_effect()?;
+            fleet_runner::check_tcp_port(spec)
+        },
+        |spec| {
+            before_effect()?;
+            fleet_runner::check_local_process(spec)
+        },
+        |spec| {
+            before_effect()?;
+            collect_runbook_snapshot(spec)
+        },
+    )
 }
 
 fn run_signed_runbook_task_queue_with_executor<E>(
@@ -7624,7 +8045,42 @@ where
         fleet_runner::RunbookExecutionOptions,
     ) -> Result<fleet_runner::RunbookExecutionReport, fleet_runner::RunnerError>,
 {
-    let config = session.config;
+    let confirmed_high_risk = task.confirmed_high_risk;
+    run_signed_runbook_task_queue_with_preparer(
+        session,
+        envelope,
+        task,
+        |runbook, package_manager| {
+            agent_secret_preparation::build_plan(
+                runbook,
+                package_manager,
+                session.task_state.secret_provider.as_ref(),
+                envelope,
+                &session.task_state.runtime,
+                confirmed_high_risk,
+            )
+        },
+        execute,
+    )
+}
+
+fn run_signed_runbook_task_queue_with_preparer<P, E>(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    task: fleet_protocol::RunbookExecutionTaskWire,
+    prepare: P,
+    execute: E,
+) -> Result<(), CliError>
+where
+    P: FnOnce(
+        &fleet_domain::Runbook,
+        fleet_runner::LinuxPackageManager,
+    ) -> Result<fleet_runner::RunbookExecutionPlan, fleet_runner::PrimitiveError>,
+    E: FnOnce(
+        &fleet_runner::RunbookExecutionPlan,
+        fleet_runner::RunbookExecutionOptions,
+    ) -> Result<fleet_runner::RunbookExecutionReport, fleet_runner::RunnerError>,
+{
     let runbook = match fleet_domain::parse_runbook_document(&task.runbook_document) {
         Ok(runbook) => runbook,
         Err(error) => {
@@ -7648,49 +8104,77 @@ where
             return Ok(());
         }
     };
-    let provider = DisabledSecretProvider;
-    let plan = match build_agent_runbook_execution_plan_with_provider(
-        &runbook,
-        package_manager,
-        &provider,
-    ) {
+    let artifact_plan = if runbook.has_secret_references() {
+        None
+    } else {
+        let key = lifecycle_report_key(
+            session.controller_namespace,
+            session.config,
+            envelope.job_id.as_str(),
+            envelope.task_id.as_str(),
+            "final-result",
+        )?;
+        Some(artifact_runbook::ArtifactRunbookReportPlan::prepare(
+            &runbook, &key,
+        )?)
+    };
+    let secret_metadata = if runbook.has_secret_references() {
+        let metadata = secret_runbook::SecretRunbookReportPlan::prepare(&runbook)?;
+        if !admit_started_runbook_execution(session, envelope, None)? {
+            return Ok(());
+        }
+        persist_agent_task_ack_report(session, envelope)?;
+        persist_agent_task_started_report(session, envelope)?;
+        Some(metadata)
+    } else {
+        None
+    };
+    let plan = match prepare(&runbook, package_manager) {
         Ok(plan) => plan,
         Err(error) => {
             let reason = error.to_string();
-            persist_agent_task_ack_report(session, envelope)?;
-            persist_runbook_failure_with_output(
+            if secret_metadata.is_none() {
+                persist_agent_task_ack_report(session, envelope)?;
+            }
+            let status = match &error {
+                fleet_runner::PrimitiveError::SecretPreparation(
+                    fleet_domain::secret_preparation::SecretPreparationFailure::Cancelled,
+                ) => fleet_protocol::TaskResultStatus::Canceled,
+                fleet_runner::PrimitiveError::SecretPreparation(
+                    fleet_domain::secret_preparation::SecretPreparationFailure::DeadlineExceeded,
+                ) => fleet_protocol::TaskResultStatus::TimedOut,
+                _ => fleet_protocol::TaskResultStatus::Failed,
+            };
+            persist_runbook_failure_with_status(
                 session,
                 envelope,
                 &reason,
                 format!("invalid runbook primitive: {reason}"),
                 false,
+                status,
             )?;
             return Ok(());
         }
     };
-    if !runbook_execution_plan_has_artifact_results(&plan) {
-        use fleet_application::delivery::ExecutionAdmission;
-
-        let execution =
-            agent_task_execution_record(session.controller_namespace, config, envelope)?;
-        let admission = session
-            .journal_client
-            .admit(&execution)
-            .map_err(|error| CliError::Http(error.to_string()))?
-            .wait(AGENT_JOURNAL_COMMIT_TIMEOUT)
-            .map_err(|error| CliError::Http(error.to_string()))?;
-        if admission == ExecutionAdmission::AlreadyRecorded {
-            return Ok(());
-        }
-        session
-            .journal_client
-            .start(&execution.snapshot().final_report_key)
-            .map_err(|error| CliError::Http(error.to_string()))?
-            .wait(AGENT_JOURNAL_COMMIT_TIMEOUT)
-            .map_err(|error| CliError::Http(error.to_string()))?;
+    let report_floor = match &artifact_plan {
+        Some(manifest) => manifest.known_report_floor(session, envelope, &plan)?,
+        None => None,
+    };
+    if secret_metadata.is_none()
+        && !admit_started_runbook_execution(session, envelope, report_floor)?
+    {
+        return Ok(());
     }
-    persist_agent_task_ack_report(session, envelope)?;
-    persist_agent_task_started_report(session, envelope)?;
+    if secret_metadata.is_none() {
+        persist_agent_task_ack_report(session, envelope)?;
+        persist_agent_task_started_report(session, envelope)?;
+    }
+    // Preparation may include bounded provider I/O. Recollect local evidence
+    // here rather than carrying its earlier sample into the first host effect.
+    let storage = session.task_state.storage.prepare_admission();
+    if !check_guarded_agent_first_effect(session, envelope, &*storage)? {
+        return Ok(());
+    }
     let report = match execute(
         &plan,
         fleet_runner::RunbookExecutionOptions {
@@ -7708,37 +8192,39 @@ where
             return Ok(());
         }
     };
-    let mut artifacts = Vec::new();
-    for outcome in &report.outcomes {
-        if let Some(artifact) = &outcome.artifact {
-            artifacts.push(fleet_protocol::TaskResultArtifactWire {
-                artifact_id: prefixed_ulid("artifact")?,
-                step_id: artifact.step_id.clone(),
-                destination: artifact.destination.clone(),
-                checksum_sha256: artifact.checksum_sha256.clone(),
-                size_bytes: artifact.size_bytes,
-                retention_class: artifact.retention_class.clone(),
-                content_bytes: artifact.content_bytes.clone(),
-            });
-        }
-    }
+    let artifacts = match (&secret_metadata, &artifact_plan) {
+        (Some(metadata), None) => metadata.artifacts_for(&report)?,
+        (None, Some(manifest)) => manifest.artifacts_for(&report)?,
+        _ => return Err(CliError::Http("Runbook report profile conflict".to_owned())),
+    };
     let (exit_code, status) = runbook_task_result_summary(&report);
-    let final_report = AgentTaskResultReport::with_artifacts(exit_code, status, "", artifacts);
-    let has_artifacts = !final_report.artifacts.is_empty();
+    let reason = if secret_metadata.is_some() {
+        secret_runbook::SecretRunbookReportPlan::failure_reason(&report)
+    } else {
+        ""
+    };
+    let final_report = AgentTaskResultReport::with_artifacts(exit_code, status, reason, artifacts);
+    let has_artifacts = secret_metadata.is_none() && !final_report.artifacts.is_empty();
     let mut stdout_sequence = 0;
     let mut stderr_sequence = 0;
     let mut stdout_chunks = 0;
     let mut stderr_chunks = 0;
-    for outcome in report.outcomes {
+    for mut outcome in report.outcomes {
+        if secret_metadata.is_some() {
+            outcome.stdout.zeroize();
+            outcome.stderr.zeroize();
+        }
         let summary_chunk = fleet_runner::CommandOutputChunk {
             stream: fleet_runner::CommandOutputStream::Stdout,
             sequence: stdout_sequence,
-            data: format!(
-                "runbook_step={} changed={:?} exit_code={:?} {}",
-                outcome.id, outcome.changed, outcome.exit_code, outcome.audit_metadata
+            data: runbook_step_summary_data(
+                &outcome.id,
+                outcome.changed,
+                outcome.exit_code,
+                &outcome.audit_metadata,
             ),
         };
-        send_or_persist_runbook_output_chunk(session, envelope, summary_chunk, has_artifacts)?;
+        persist_runbook_output_chunk(session, envelope, summary_chunk)?;
         stdout_sequence += 1;
         stdout_chunks += 1;
         if !outcome.stdout.is_empty() {
@@ -7747,7 +8233,7 @@ where
                 sequence: stdout_sequence,
                 data: outcome.stdout,
             };
-            send_or_persist_runbook_output_chunk(session, envelope, chunk, has_artifacts)?;
+            persist_runbook_output_chunk(session, envelope, chunk)?;
             stdout_sequence += 1;
             stdout_chunks += 1;
         }
@@ -7757,13 +8243,23 @@ where
                 sequence: stderr_sequence,
                 data: outcome.stderr,
             };
-            send_or_persist_runbook_output_chunk(session, envelope, chunk, has_artifacts)?;
+            persist_runbook_output_chunk(session, envelope, chunk)?;
             stderr_sequence += 1;
             stderr_chunks += 1;
         }
     }
-    if has_artifacts {
-        send_ephemeral_artifact_final_result_report(
+    if secret_metadata.is_some() {
+        secret_runbook::SecretRunbookReportPlan::persist_final(
+            session,
+            envelope,
+            final_report.with_output_summary(fleet_protocol::delivery_v2::V2OutputSummary {
+                stdout_chunks,
+                stderr_chunks,
+                truncated: false,
+            }),
+        )?;
+    } else if has_artifacts {
+        artifact_runbook::persist_final(
             session,
             envelope,
             final_report.with_output_summary(fleet_protocol::delivery_v2::V2OutputSummary {
@@ -7788,14 +8284,22 @@ where
     Ok(())
 }
 
-fn runbook_execution_plan_has_artifact_results(plan: &fleet_runner::RunbookExecutionPlan) -> bool {
-    plan.steps.iter().any(|step| {
-        matches!(
-            &step.action,
-            fleet_runner::RunbookExecutionAction::FileCopy(spec)
-                if spec.artifact_retention_class.is_some()
-        )
-    })
+/// Admission commits the existing final reserve; only a new durable start grants effects.
+fn admit_started_runbook_execution(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    known_non_final: Option<fleet_domain::delivery::JournalUsage>,
+) -> Result<bool, CliError> {
+    Ok(begin_guarded_agent_execution(session, envelope, known_non_final)?.is_some())
+}
+
+fn runbook_step_summary_data(
+    id: &str,
+    changed: Option<bool>,
+    exit_code: Option<i32>,
+    audit_metadata: &str,
+) -> String {
+    format!("runbook_step={id} changed={changed:?} exit_code={exit_code:?} {audit_metadata}\n")
 }
 
 fn runbook_task_result_summary(
@@ -7837,6 +8341,24 @@ fn persist_runbook_failure_with_output(
     output: String,
     truncated: bool,
 ) -> Result<(), CliError> {
+    persist_runbook_failure_with_status(
+        session,
+        envelope,
+        reason,
+        output,
+        truncated,
+        fleet_protocol::TaskResultStatus::Failed,
+    )
+}
+
+fn persist_runbook_failure_with_status(
+    session: &AgentTaskExecutionSession<'_>,
+    envelope: &fleet_domain::TaskEnvelope,
+    reason: &str,
+    output: String,
+    truncated: bool,
+    status: fleet_protocol::TaskResultStatus,
+) -> Result<(), CliError> {
     persist_task_output_report(
         session.journal_client,
         session.controller_namespace,
@@ -7853,211 +8375,28 @@ fn persist_runbook_failure_with_output(
         session.controller_namespace,
         session.config,
         envelope,
-        AgentTaskResultReport::new(-1, fleet_protocol::TaskResultStatus::Failed, reason)
-            .with_output_summary(fleet_protocol::delivery_v2::V2OutputSummary {
+        AgentTaskResultReport::new(-1, status, reason).with_output_summary(
+            fleet_protocol::delivery_v2::V2OutputSummary {
                 stdout_chunks: 0,
                 stderr_chunks: 1,
                 truncated,
-            }),
+            },
+        ),
     )?;
     Ok(())
 }
 
-fn send_or_persist_runbook_output_chunk(
+fn persist_runbook_output_chunk(
     session: &AgentTaskExecutionSession<'_>,
     envelope: &fleet_domain::TaskEnvelope,
     chunk: fleet_runner::CommandOutputChunk,
-    ephemeral_artifact_path: bool,
 ) -> Result<(), CliError> {
-    if ephemeral_artifact_path {
-        send_agent_output_chunk_queue(
-            session.outbound_sender,
-            session.config,
-            session.correlation_id,
-            envelope,
-            chunk,
-        )
-    } else {
-        persist_task_output_report(
-            session.journal_client,
-            session.controller_namespace,
-            session.config,
-            envelope,
-            chunk,
-        )?;
-        Ok(())
-    }
-}
-
-fn send_ephemeral_artifact_final_result_report(
-    session: &AgentTaskExecutionSession<'_>,
-    envelope: &fleet_domain::TaskEnvelope,
-    report: AgentTaskResultReport,
-) -> Result<(), CliError> {
-    use fleet_domain::delivery::ReportClass;
-
-    if report.artifacts.is_empty() {
-        return Err(CliError::Http(
-            "artifact final result requires at least one artifact".to_owned(),
-        ));
-    }
-    let key = lifecycle_report_key(
+    persist_task_output_report(
+        session.journal_client,
         session.controller_namespace,
         session.config,
-        envelope.job_id.as_str(),
-        envelope.task_id.as_str(),
-        "final-result",
-    )?;
-    let body = serde_json::to_vec(&report)
-        .map_err(|_| CliError::Http("failed to encode artifact final result".to_owned()))?;
-    let report =
-        fleet_protocol::delivery_v2::V2TaskReportWire::new(&key, ReportClass::FinalResult, &body)
-            .map_err(|error| CliError::Http(error.to_string()))?;
-    enqueue_wire_message(
-        session.outbound_sender,
-        fleet_protocol::WireMessage::new(
-            prefixed_ulid("msg")?,
-            session.correlation_id.to_owned(),
-            Some(session.config.agent_id.clone()),
-            epoch_millis() as u64,
-            fleet_protocol::WirePayload::TaskReport(report),
-        ),
-    )?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn send_or_persist_runbook_final_result(
-    session: &AgentTaskExecutionSession<'_>,
-    envelope: &fleet_domain::TaskEnvelope,
-    report: AgentTaskResultReport,
-) -> Result<(), CliError> {
-    if report.artifacts.is_empty() {
-        persist_no_artifact_final_result_report(
-            session.journal_client,
-            session.controller_namespace,
-            session.config,
-            envelope,
-            report,
-        )?;
-    } else {
-        send_ephemeral_artifact_final_result_report(session, envelope, report)?;
-    }
-    Ok(())
-}
-
-fn run_signed_command_task(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    command: fleet_protocol::CommandTaskWire,
-) -> Result<(), CliError> {
-    let mut spec = fleet_runner::CommandSpec::new(
-        command.program,
-        command.args,
-        Duration::from_millis(command.timeout_ms),
-    );
-    spec.max_output_bytes = command.max_output_bytes;
-    send_agent_task_started(socket, config, correlation_id, envelope)?;
-    let mut streamed_any = false;
-    let result = fleet_runner::run_command_streaming_with_cancel(
-        spec,
-        || false,
-        |chunk| {
-            streamed_any = true;
-            send_agent_output_chunk(socket, config, correlation_id, envelope, chunk)
-                .map_err(|error| fleet_runner::RunnerError::Stream(error.to_string()))
-        },
-    );
-    let (output, result_status, reason) = command_execution_result(result);
-    if !streamed_any && output.exit_code != 0 && !output.stderr.is_empty() {
-        send_agent_output_chunk(
-            socket,
-            config,
-            correlation_id,
-            envelope,
-            fleet_runner::CommandOutputChunk {
-                stream: fleet_runner::CommandOutputStream::Stderr,
-                sequence: 0,
-                data: output.stderr.clone(),
-            },
-        )?;
-    }
-    send_agent_task_result(
-        socket,
-        config,
-        correlation_id,
         envelope,
-        output.exit_code,
-        result_status,
-        &reason,
-    )?;
-    Ok(())
-}
-
-fn run_signed_drift_check_task(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    task: fleet_protocol::DriftCheckTaskWire,
-) -> Result<(), CliError> {
-    let policy = match fleet_domain::parse_policy_document(&task.policy_document) {
-        Ok(policy) => policy,
-        Err(error) => {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence: 0,
-                    data: format!("invalid drift policy: {error}"),
-                },
-            )?;
-            send_agent_task_result(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                -1,
-                fleet_protocol::TaskResultStatus::Failed,
-                &error.to_string(),
-            )?;
-            return Ok(());
-        }
-    };
-    send_agent_task_started(socket, config, correlation_id, envelope)?;
-    let report = fleet_runner::evaluate_policy_drift(&policy, &fleet_runner::LocalDriftProbe);
-    let message = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        drift_report_payload_for_envelope(
-            &config.agent_id,
-            envelope,
-            drift_status_to_cli(&report.status).to_owned(),
-            report.expected,
-            report.actual,
-        ),
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&message)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    send_agent_task_result(
-        socket,
-        config,
-        correlation_id,
-        envelope,
-        0,
-        fleet_protocol::TaskResultStatus::Succeeded,
-        "",
+        chunk,
     )?;
     Ok(())
 }
@@ -8075,16 +8414,6 @@ fn local_runbook_package_manager(
     } else {
         Ok(fleet_runner::LinuxPackageManager::Apt)
     }
-}
-
-fn runbook_command_runner(
-    command: &fleet_runner::PrimitiveCommand,
-    spec: &fleet_runner::CommandSpec,
-) -> Result<fleet_runner::CommandOutput, fleet_runner::RunnerError> {
-    let mut spec = spec.clone();
-    spec.program = command.program.clone();
-    spec.args = command.args.clone();
-    fleet_runner::run_command_with_spec(spec)
 }
 
 fn collect_runbook_snapshot(
@@ -8146,256 +8475,6 @@ where
         })
 }
 
-fn run_signed_runbook_task(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    task: fleet_protocol::RunbookExecutionTaskWire,
-) -> Result<(), CliError> {
-    let runbook = match fleet_domain::parse_runbook_document(&task.runbook_document) {
-        Ok(runbook) => runbook,
-        Err(error) => {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence: 0,
-                    data: format!("invalid runbook: {error}"),
-                },
-            )?;
-            send_agent_task_result(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                -1,
-                fleet_protocol::TaskResultStatus::Failed,
-                &error.to_string(),
-            )?;
-            return Ok(());
-        }
-    };
-    let package_manager = match local_runbook_package_manager(&runbook) {
-        Ok(package_manager) => package_manager,
-        Err(error) => {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence: 0,
-                    data: error.to_owned(),
-                },
-            )?;
-            send_agent_task_result(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                -1,
-                fleet_protocol::TaskResultStatus::Failed,
-                error,
-            )?;
-            return Ok(());
-        }
-    };
-    let provider = DisabledSecretProvider;
-    let plan = match build_agent_runbook_execution_plan_with_provider(
-        &runbook,
-        package_manager,
-        &provider,
-    ) {
-        Ok(plan) => plan,
-        Err(error) => {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence: 0,
-                    data: format!("invalid runbook primitive: {error}"),
-                },
-            )?;
-            send_agent_task_result(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                -1,
-                fleet_protocol::TaskResultStatus::Failed,
-                &error.to_string(),
-            )?;
-            return Ok(());
-        }
-    };
-    send_agent_task_started(socket, config, correlation_id, envelope)?;
-    let report = match fleet_runner::execute_runbook_execution_plan_with_hooks(
-        &plan,
-        fleet_runner::RunbookExecutionOptions {
-            confirmed_high_risk: task.confirmed_high_risk,
-            check_mode: runbook.check_mode,
-            dry_run: runbook.dry_run,
-            command_timeout: Duration::from_millis(task.timeout_ms),
-            ..fleet_runner::RunbookExecutionOptions::default()
-        },
-        runbook_command_runner,
-        fleet_runner::copy_file_atomic,
-        fleet_runner::check_tcp_port,
-        fleet_runner::check_local_process,
-        collect_runbook_snapshot,
-    ) {
-        Ok(report) => report,
-        Err(error) => {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence: 0,
-                    data: error.to_string(),
-                },
-            )?;
-            send_agent_task_result(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                -1,
-                fleet_protocol::TaskResultStatus::Failed,
-                &error.to_string(),
-            )?;
-            return Ok(());
-        }
-    };
-    let mut sequence = 0;
-    let mut artifacts = Vec::new();
-    for outcome in report.outcomes {
-        if let Some(artifact) = &outcome.artifact {
-            artifacts.push(fleet_protocol::TaskResultArtifactWire {
-                artifact_id: prefixed_ulid("artifact")?,
-                step_id: artifact.step_id.clone(),
-                destination: artifact.destination.clone(),
-                checksum_sha256: artifact.checksum_sha256.clone(),
-                size_bytes: artifact.size_bytes,
-                retention_class: artifact.retention_class.clone(),
-                content_bytes: artifact.content_bytes.clone(),
-            });
-        }
-        let summary = format!(
-            "runbook_step={} changed={:?} exit_code={:?} {}",
-            outcome.id, outcome.changed, outcome.exit_code, outcome.audit_metadata
-        );
-        send_agent_output_chunk(
-            socket,
-            config,
-            correlation_id,
-            envelope,
-            fleet_runner::CommandOutputChunk {
-                stream: fleet_runner::CommandOutputStream::Stdout,
-                sequence,
-                data: summary,
-            },
-        )?;
-        sequence += 1;
-        if !outcome.stdout.is_empty() {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stdout,
-                    sequence,
-                    data: outcome.stdout,
-                },
-            )?;
-            sequence += 1;
-        }
-        if !outcome.stderr.is_empty() {
-            send_agent_output_chunk(
-                socket,
-                config,
-                correlation_id,
-                envelope,
-                fleet_runner::CommandOutputChunk {
-                    stream: fleet_runner::CommandOutputStream::Stderr,
-                    sequence,
-                    data: outcome.stderr,
-                },
-            )?;
-            sequence += 1;
-        }
-    }
-    send_agent_task_result_report(
-        socket,
-        config,
-        correlation_id,
-        envelope,
-        AgentTaskResultReport::with_artifacts(
-            0,
-            fleet_protocol::TaskResultStatus::Succeeded,
-            "",
-            artifacts,
-        ),
-    )?;
-    Ok(())
-}
-
-fn send_agent_task_ack(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-) -> Result<(), CliError> {
-    send_wire_message_to_socket(
-        socket,
-        &agent_task_ack_message(config, correlation_id, envelope)?,
-    )
-}
-
-fn send_agent_task_started(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-) -> Result<(), CliError> {
-    send_wire_message_to_socket(
-        socket,
-        &agent_task_started_message(config, correlation_id, envelope)?,
-    )
-}
-
-fn send_agent_task_rejected(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    reason_code: fleet_protocol::TaskRejectionReasonCode,
-    reason: &str,
-) -> Result<(), CliError> {
-    send_wire_message_to_socket(
-        socket,
-        &agent_task_rejected_message(
-            config,
-            correlation_id,
-            envelope.job_id.as_str(),
-            envelope.task_id.as_str(),
-            reason_code,
-            reason,
-        )?,
-    )
-}
-
 fn persist_agent_task_rejected_report(
     session: &AgentTaskExecutionSession<'_>,
     envelope: &fleet_domain::TaskEnvelope,
@@ -8438,62 +8517,6 @@ fn persist_agent_task_rejected_report_with_journal(
         },
         "durable task rejection",
     )
-}
-
-fn agent_task_ack_message(
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-) -> Result<fleet_protocol::WireMessage, CliError> {
-    Ok(fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::TaskAck {
-            job_id: envelope.job_id.as_str().to_owned(),
-            task_id: envelope.task_id.as_str().to_owned(),
-        },
-    ))
-}
-
-fn agent_task_started_message(
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-) -> Result<fleet_protocol::WireMessage, CliError> {
-    Ok(fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::TaskStarted {
-            job_id: envelope.job_id.as_str().to_owned(),
-            task_id: envelope.task_id.as_str().to_owned(),
-        },
-    ))
-}
-
-fn agent_task_rejected_message(
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    job_id: &str,
-    task_id: &str,
-    reason_code: fleet_protocol::TaskRejectionReasonCode,
-    reason: &str,
-) -> Result<fleet_protocol::WireMessage, CliError> {
-    Ok(fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::TaskRejected {
-            job_id: job_id.to_owned(),
-            task_id: task_id.to_owned(),
-            reason_code,
-            reason: fleet_core::redact_secret(reason),
-        },
-    ))
 }
 
 fn task_rejection_reason_from_runner_error(
@@ -8570,54 +8593,6 @@ impl AgentTaskResultReport {
     }
 }
 
-fn send_agent_task_result(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    exit_code: i32,
-    status: fleet_protocol::TaskResultStatus,
-    reason: &str,
-) -> Result<(), CliError> {
-    send_agent_task_result_report(
-        socket,
-        config,
-        correlation_id,
-        envelope,
-        AgentTaskResultReport::new(exit_code, status, reason),
-    )
-}
-
-fn send_agent_task_result_report(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    report: AgentTaskResultReport,
-) -> Result<(), CliError> {
-    let result = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::TaskResult {
-            job_id: envelope.job_id.as_str().to_owned(),
-            task_id: envelope.task_id.as_str().to_owned(),
-            exit_code: report.exit_code,
-            status: Some(report.status),
-            reason: report.reason,
-            artifacts: report.artifacts,
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&result)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 fn send_agent_task_result_queue_report(
     outbound_sender: &AgentOutboundQueue,
@@ -8645,34 +8620,7 @@ fn send_agent_task_result_queue_report(
     )
 }
 
-fn send_agent_output_chunk(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-    config: &LocalAgentConfig,
-    correlation_id: &str,
-    envelope: &fleet_domain::TaskEnvelope,
-    chunk: fleet_runner::CommandOutputChunk,
-) -> Result<(), CliError> {
-    let message = fleet_protocol::WireMessage::new(
-        prefixed_ulid("msg")?,
-        correlation_id.to_owned(),
-        Some(config.agent_id.clone()),
-        epoch_millis() as u64,
-        fleet_protocol::WirePayload::OutputChunk {
-            job_id: envelope.job_id.as_str().to_owned(),
-            task_id: envelope.task_id.as_str().to_owned(),
-            stream: output_stream_to_wire(chunk.stream),
-            sequence: chunk.sequence,
-            data: chunk.data,
-        },
-    );
-    socket
-        .send(Message::Text(
-            fleet_protocol::encode_message(&message)
-                .map_err(|error| CliError::Http(error.to_string()))?,
-        ))
-        .map_err(|error| CliError::Http(error.to_string()))
-}
-
+#[cfg(test)]
 fn send_agent_output_chunk_queue(
     outbound_sender: &AgentOutboundQueue,
     config: &LocalAgentConfig,
@@ -9003,6 +8951,9 @@ struct AgentJournalReportDelivery {
     >,
     acknowledged_during_pending_scan: HashSet<fleet_domain::delivery::ReportKey>,
     next_scan_at: Instant,
+    next_observation_at: Instant,
+    pending_high_water: usize,
+    acknowledgement_high_water: usize,
 }
 
 impl AgentJournalReportDelivery {
@@ -9018,6 +8969,9 @@ impl AgentJournalReportDelivery {
             acknowledgement_tickets: HashMap::new(),
             acknowledged_during_pending_scan: HashSet::new(),
             next_scan_at: Instant::now(),
+            next_observation_at: Instant::now(),
+            pending_high_water: 0,
+            acknowledgement_high_water: 0,
         }
     }
 
@@ -9032,7 +8986,9 @@ impl AgentJournalReportDelivery {
         self.submit_pending_scan_if_due()?;
         self.poll_pending_scan()?;
 
+        self.pending_high_water = self.pending_high_water.max(self.pending.len());
         let now = Instant::now();
+        self.observe_numeric_state(now);
         let mut due = self
             .pending
             .iter()
@@ -9069,6 +9025,42 @@ impl AgentJournalReportDelivery {
             }
         }
         Ok(())
+    }
+
+    // FieldDebug's bounded, number-only probe shares the report owner. It never
+    // opens the journal or changes scan/send quotas, retries or receipt ordering.
+    fn observe_numeric_state(&mut self, now: Instant) {
+        if !tracing::enabled!(target: "fleet::load", tracing::Level::DEBUG)
+            || now < self.next_observation_at
+        {
+            return;
+        }
+        self.next_observation_at = now + Duration::from_secs(1);
+        if let Ok(value) = self.client.observation() {
+            tracing::debug!(target: "fleet::load",
+                requests = value.outstanding_requests,
+                request_bytes = value.outstanding_bytes,
+                request_high_water = value.high_water_requests,
+                request_bytes_high_water = value.high_water_bytes,
+                submitted = value.submitted,
+                started = value.started,
+                completed = value.completed,
+                failed = value.failed,
+                busy = value.busy,
+                worker_wait_us = value.wait_us,
+                worker_max_wait_us = value.max_wait_us,
+                worker_work_us = value.work_us,
+                worker_max_work_us = value.max_work_us,
+                pending_reports = self.pending.len(),
+                pending_reports_high_water = self.pending_high_water,
+                pending_acknowledgements = self.acknowledgement_tickets.len(),
+                pending_acknowledgements_high_water = self.acknowledgement_high_water,
+                pending_scan = usize::from(self.pending_scan.is_some()),
+                "agent_journal_timing"
+            );
+        } else {
+            tracing::debug!(target: "fleet::load", "agent_journal_timing_unavailable");
+        }
     }
 
     fn submit_pending_scan_if_due(&mut self) -> Result<(), CliError> {
@@ -9182,6 +9174,9 @@ impl AgentJournalReportDelivery {
         match self.client.acknowledge(&candidate.key, candidate.digest) {
             Ok(ticket) => {
                 self.acknowledgement_tickets.insert(candidate.key, ticket);
+                self.acknowledgement_high_water = self
+                    .acknowledgement_high_water
+                    .max(self.acknowledgement_tickets.len());
             }
             Err(fleet_agent::journal_worker::JournalWorkerError::Busy) => {}
             Err(error) => return Err(CliError::Http(error.to_string())),
@@ -9331,6 +9326,7 @@ fn task_envelope_from_wire(
     })
 }
 
+#[cfg(test)]
 fn output_stream_to_wire(
     stream: fleet_runner::CommandOutputStream,
 ) -> fleet_protocol::OutputStream {
@@ -9394,6 +9390,11 @@ fn system_time_to_millis(value: SystemTime) -> u64 {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    #[cfg(unix)]
+    mod artifact_execution_tests;
+    #[cfg(unix)]
+    mod secret_execution_tests;
+    mod storage_execution_tests;
 
     #[test]
     fn authenticated_session_requires_valid_controller_delivery_identity() {
@@ -9625,6 +9626,22 @@ steps:
     fn agent_runbook_secret_handoff_static_provider_renders_without_artifact_body() {
         let destination = unique_test_dir("agent-secret-handoff").join("secret.conf");
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                destination.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        // Darwin's temporary-directory aliases contain symlinks; production rejects those.
+        let destination = destination
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("secret.conf");
         let runbook = fleet_domain::parse_runbook_document(&format!(
             r#"
 apiVersion: fleet.sponzey.dev/v1alpha1
@@ -9658,7 +9675,12 @@ steps:
                 confirmed_high_risk: true,
                 ..fleet_runner::RunbookExecutionOptions::default()
             },
-            runbook_command_runner,
+            |command, spec| {
+                let mut spec = spec.clone();
+                spec.program = command.program.clone();
+                spec.args = command.args.clone();
+                fleet_runner::run_command_with_spec(spec)
+            },
             fleet_runner::copy_file_atomic,
             fleet_runner::check_tcp_port,
             fleet_runner::check_local_process,
@@ -9700,13 +9722,8 @@ steps:
         )
         .unwrap();
 
-        let error = execute_apply(ApplyCommand { file: runbook_path })
-            .expect_err("apply validation must not resolve secret-backed templates");
-
-        let message = error.to_string();
-        assert!(message.contains("invalid runbook primitive"));
-        assert!(!message.contains("apply-token"));
-        assert!(!message.contains("secret://app"));
+        execute_apply(ApplyCommand { file: runbook_path })
+            .expect("apply validates syntax without resolving secret-backed templates");
     }
 
     #[test]
@@ -10013,6 +10030,7 @@ steps:
             Path::new("/var/lib/fleet"),
             Some("fleet"),
             Some("fleet"),
+            None,
         )
         .unwrap();
 
@@ -10034,6 +10052,7 @@ steps:
             Path::new("/var/lib/fleet path"),
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -10052,6 +10071,7 @@ steps:
                 Path::new("/var/lib/fleet"),
                 None,
                 None,
+                None,
             ),
             Err(CliError::ServiceBinaryMustBeAbsolute(_))
         ));
@@ -10065,6 +10085,7 @@ steps:
                 Path::new("/usr/local/bin/fleet"),
                 Path::new("/var/lib/fleet"),
                 Some("bad user"),
+                None,
                 None,
             ),
             Err(CliError::InvalidServiceAccount(_))
@@ -12279,6 +12300,37 @@ steps:
     }
 
     #[test]
+    fn controller_start_help_explains_database_support() {
+        let mut command = Cli::command();
+        let start = command
+            .find_subcommand_mut("controller")
+            .unwrap()
+            .find_subcommand_mut("start")
+            .unwrap();
+        let help = start.render_long_help().to_string();
+        let database_help = help
+            .split_once("--db <DB>")
+            .unwrap()
+            .1
+            .lines()
+            .take_while(|line| !line.trim_start().starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(
+            database_help.contains("SQLite (sqlite://) is supported"),
+            "{help}"
+        );
+        assert!(
+            database_help.contains(
+                "PostgreSQL Controller startup is unsupported because assignment and report recovery are unavailable"
+            ),
+            "{help}"
+        );
+    }
+
+    #[test]
     fn agent_start_help_explains_enrollment_and_examples() {
         let mut command = Cli::command();
         let agent = command
@@ -12312,6 +12364,27 @@ steps:
             "0 means retry indefinitely",
         ] {
             assert!(help.contains(expected), "missing help entry: {expected}");
+        }
+
+        let once_help = help
+            .split_once("      --once\n")
+            .expect("once option should be documented")
+            .1
+            .split("\n      --")
+            .next()
+            .expect("once option should have help")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "can execute pending signed tasks",
+            "stays connected after the first heartbeat",
+            "exits without reconnecting when the first session ends or the connection attempt fails",
+        ] {
+            assert!(
+                once_help.contains(expected),
+                "missing --once guidance: {expected}"
+            );
         }
     }
 
@@ -13359,13 +13432,10 @@ steps:
         )
         .unwrap();
         let journal = worker.client();
-        let outbound = test_outbound_queue(4);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-output-journal-failure",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -13453,12 +13523,14 @@ steps:
         .unwrap();
         let first_client = worker.client();
         let outbound = test_outbound_queue(8);
-        let task_state = test_task_session_state();
+        let (storage, capacity_source) = storage_execution_tests::storage_fixture(1000);
+        let task_state = AgentTaskSessionState {
+            storage,
+            ..test_task_session_state()
+        };
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-command-final",
             task_state: &task_state,
             journal_client: &first_client,
             controller_namespace: &namespace,
@@ -13482,6 +13554,13 @@ steps:
             .wait(Duration::from_secs(5))
             .unwrap();
         assert_eq!(first_pending.len(), 5);
+        capacity_source.available.store(0, Ordering::SeqCst);
+        assert!(
+            fleet_application::storage_admission::NewWorkStorageCheck::check_new_work(
+                task_state.storage.prepare_admission().as_ref()
+            )
+            .is_err()
+        );
         let ack = first_pending
             .iter()
             .find(|entry| entry.report.key.parts()[4] == "task-ack")
@@ -13534,6 +13613,13 @@ steps:
         )
         .unwrap();
         let client = reopened_worker.client();
+        capacity_source.unavailable.store(true, Ordering::SeqCst);
+        assert!(
+            fleet_application::storage_admission::NewWorkStorageCheck::check_new_work(
+                task_state.storage.prepare_admission().as_ref()
+            )
+            .is_err()
+        );
         let pending = client
             .pending(AGENT_REPORT_BATCH_SIZE, AGENT_REPORT_BATCH_BYTES)
             .unwrap()
@@ -13714,13 +13800,10 @@ steps:
         )
         .unwrap();
         let client = worker.client();
-        let outbound = test_outbound_queue(8);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-runbook-start-intent",
             task_state: &task_state,
             journal_client: &client,
             controller_namespace: &namespace,
@@ -13848,10 +13931,8 @@ steps:
         let outbound = test_outbound_queue(8);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-runbook-admission-failure",
             task_state: &task_state,
             journal_client: &client,
             controller_namespace: &namespace,
@@ -13954,10 +14035,8 @@ steps:
         let outbound = test_outbound_queue(8);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-runbook-final",
             task_state: &task_state,
             journal_client: &client,
             controller_namespace: &namespace,
@@ -14196,17 +14275,20 @@ steps:
             content_bytes: Some(b"cfg".to_vec()),
         };
         let reopened_session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: &keys.public_key_hex,
-            correlation_id: "corr-runbook-artifact",
             task_state: &task_state,
             journal_client: &reopened_client,
             controller_namespace: &namespace,
         };
-        send_or_persist_runbook_final_result(
+        // Exercise artifact encoding under a separate report identity; ACK cleanup
+        // has already removed the earlier execution metadata, not its nonce guard.
+        let mut artifact_envelope = envelope.clone();
+        artifact_envelope.job_id = fleet_domain::JobId::new("job-artifact-encoding").unwrap();
+        artifact_envelope.task_id = fleet_domain::TaskId::new("task-artifact-encoding").unwrap();
+        artifact_runbook::persist_final(
             &reopened_session,
-            &envelope,
+            &artifact_envelope,
             AgentTaskResultReport::with_artifacts(
                 0,
                 fleet_protocol::TaskResultStatus::Succeeded,
@@ -14215,30 +14297,26 @@ steps:
             ),
         )
         .unwrap();
-        let artifact_result = outbound.lock().unwrap().remove_pending_report().unwrap();
-        let fleet_protocol::WirePayload::TaskReport(artifact_result) = artifact_result.payload
-        else {
-            panic!("artifact-producing Runbook must use the v2 final-result report");
-        };
-        assert_eq!(
-            artifact_result.class,
-            fleet_protocol::delivery_v2::V2ReportClassWire::FinalResult
-        );
-        let report_body = artifact_result.body_bytes().unwrap();
-        let report_body: fleet_protocol::delivery_v2::V2FinalResultReportBody =
-            serde_json::from_slice(&report_body).unwrap();
-        assert_eq!(report_body.artifacts, vec![artifact]);
+        assert!(outbound.lock().unwrap().remove_pending_report().is_none());
         let remaining = reopened_client
             .pending(AGENT_REPORT_BATCH_SIZE, AGENT_REPORT_BATCH_BYTES)
             .unwrap()
             .wait(Duration::from_secs(5))
             .unwrap();
-        assert_eq!(remaining.len(), output_report_count + 2);
+        assert_eq!(remaining.len(), output_report_count + 3);
         assert!(
             remaining
                 .iter()
                 .any(|entry| entry.report.key.parts()[4] == "task-started")
         );
+        let artifact_report = remaining
+            .iter()
+            .find(|entry| entry.report.key.parts()[2] == "job-artifact-encoding")
+            .unwrap();
+        assert_eq!(artifact_report.report.class, ReportClass::FinalResult);
+        let report_body: fleet_protocol::delivery_v2::V2FinalResultReportBody =
+            serde_json::from_slice(artifact_report.report.body()).unwrap();
+        assert_eq!(report_body.artifacts, vec![artifact]);
         reopened.shutdown().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -14284,10 +14362,8 @@ steps:
         let outbound = test_outbound_queue(0);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-runbook-output-full",
             task_state: &task_state,
             journal_client: &client,
             controller_namespace: &namespace,
@@ -14306,6 +14382,7 @@ steps:
             .is_ok(),
             "durable Runbook output must not depend on ephemeral queue capacity"
         );
+        assert!(TestOutboundReceiver(outbound).try_recv().is_err());
         let pending = client
             .pending(AGENT_REPORT_BATCH_SIZE, AGENT_REPORT_BATCH_BYTES)
             .unwrap()
@@ -14329,6 +14406,20 @@ steps:
         drop(client);
         worker.shutdown().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runbook_step_summary_ends_before_port_check_stdout() {
+        let summary = runbook_step_summary_data(
+            "controller-listener:port.check",
+            Some(false),
+            None,
+            "primitive=port.check,host=127.0.0.1,port=34841",
+        );
+        assert_eq!(
+            summary + "127.0.0.1:34841",
+            "runbook_step=controller-listener:port.check changed=Some(false) exit_code=None primitive=port.check,host=127.0.0.1,port=34841\n127.0.0.1:34841"
+        );
     }
 
     #[test]
@@ -14404,13 +14495,29 @@ steps:
         let now = SystemTime::now();
         let issued_at = now - Duration::from_secs(1);
         let expires_at = now + Duration::from_secs(60);
-        let envelope = signed_test_task_envelope(
+        let mut envelope = signed_test_task_envelope(
             &config.agent_id,
             "nonce-command-start-intent",
             "payload-command-start-intent",
             &keys.private_key_hex,
             issued_at,
             expires_at,
+        );
+        envelope.payload_hash = fleet_domain::task_signing_payload(
+            &envelope,
+            fleet_domain::TaskSigningInput::Command {
+                program: "sleep",
+                args: &["2".into()],
+                timeout: Duration::from_millis(5000),
+                max_output_bytes: 1024,
+            },
+        )
+        .unwrap();
+        envelope.signature = Some(
+            fleet_domain::TaskSignature::new(
+                fleet_core::sign_challenge(&keys.private_key_hex, &envelope.payload_hash).unwrap(),
+            )
+            .unwrap(),
         );
         let wire_envelope = fleet_protocol::SignedTaskEnvelopeWire {
             job_id: envelope.job_id.as_str().to_owned(),
@@ -14432,10 +14539,8 @@ steps:
         let outbound = test_outbound_queue(4);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: &keys.public_key_hex,
-            correlation_id: "corr-command-execution-intent",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -14723,10 +14828,8 @@ steps:
         let outbound = test_outbound_queue(4);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-command-admission-failure",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -15032,13 +15135,29 @@ steps:
         let now = SystemTime::now();
         let issued_at = now - Duration::from_secs(1);
         let expires_at = now + Duration::from_secs(60);
-        let envelope = signed_test_task_envelope(
+        let mut envelope = signed_test_task_envelope(
             &config.agent_id,
             "nonce-canceled-before-start",
             "payload-canceled-before-start",
             &keys.private_key_hex,
             issued_at,
             expires_at,
+        );
+        envelope.payload_hash = fleet_domain::task_signing_payload(
+            &envelope,
+            fleet_domain::TaskSigningInput::Command {
+                program: "must-not-run",
+                args: &[],
+                timeout: Duration::from_millis(1000),
+                max_output_bytes: 1024,
+            },
+        )
+        .unwrap();
+        envelope.signature = Some(
+            fleet_domain::TaskSignature::new(
+                fleet_core::sign_challenge(&keys.private_key_hex, &envelope.payload_hash).unwrap(),
+            )
+            .unwrap(),
         );
         let wire_envelope = fleet_protocol::SignedTaskEnvelopeWire {
             job_id: envelope.job_id.as_str().to_owned(),
@@ -15070,10 +15189,8 @@ steps:
                 .unwrap()
         );
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: &keys.public_key_hex,
-            correlation_id: "corr-canceled-before-start",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -15143,13 +15260,28 @@ steps:
         let now = SystemTime::now();
         let issued_at = now - Duration::from_secs(1);
         let expires_at = now + Duration::from_secs(60);
-        let envelope = signed_test_task_envelope(
+        let mut envelope = signed_test_task_envelope(
             &config.agent_id,
             "nonce-runbook-canceled-before-start",
-            "payload-runbook-canceled-before-start",
+            "replaced-by-full-profile-below",
             &keys.private_key_hex,
             issued_at,
             expires_at,
+        );
+        envelope.payload_hash = fleet_domain::task_signing_payload(
+            &envelope,
+            fleet_domain::TaskSigningInput::RunbookExecution {
+                runbook_document: "apiVersion: [invalid",
+                timeout: Duration::from_millis(1000),
+                confirmed_high_risk: false,
+            },
+        )
+        .unwrap();
+        envelope.signature = Some(
+            fleet_domain::TaskSignature::new(
+                fleet_core::sign_challenge(&keys.private_key_hex, &envelope.payload_hash).unwrap(),
+            )
+            .unwrap(),
         );
         let wire_envelope = fleet_protocol::SignedTaskEnvelopeWire {
             job_id: envelope.job_id.as_str().to_owned(),
@@ -15181,10 +15313,8 @@ steps:
                 .unwrap()
         );
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: &keys.public_key_hex,
-            correlation_id: "corr-runbook-canceled-before-start",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -15258,10 +15388,8 @@ steps:
         let outbound = test_outbound_queue(4);
         let task_state = test_task_session_state();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &outbound,
             config: &config,
             controller_public_key: "unused-in-this-test",
-            correlation_id: "corr-timeout-final-result",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -15839,10 +15967,8 @@ spec:
         let journal = worker.client();
         let sender = test_outbound_queue(8);
         let session = AgentTaskExecutionSession {
-            outbound_sender: &sender,
             config: &config,
             controller_public_key: "controller-public-key",
-            correlation_id: "corr-drift-final",
             task_state: &test_task_session_state(),
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -15916,10 +16042,8 @@ spec:
         let invalid_sender = test_outbound_queue(4);
         let invalid_task_state = test_task_session_state();
         let invalid_session = AgentTaskExecutionSession {
-            outbound_sender: &invalid_sender,
             config: &config,
             controller_public_key: "controller-public-key",
-            correlation_id: "corr-drift-invalid",
             task_state: &invalid_task_state,
             journal_client: &reopened_client,
             controller_namespace: &namespace,
@@ -16195,6 +16319,46 @@ spec:
     }
 
     #[test]
+    fn agent_capability_report_supports_catalog_templates_without_extra_privilege() {
+        let probe = AgentCapabilityProbe {
+            privilege_level: fleet_protocol::CapabilityPrivilegeLevelWire::Unprivileged,
+            package_manager: None,
+            service_manager: None,
+        };
+        let names = agent_capability_names(&probe);
+        assert!(names.contains(&"file_copy".to_owned()));
+        assert!(!names.contains(&"package_install".to_owned()));
+        assert!(!names.contains(&"service_control".to_owned()));
+        assert_eq!(
+            probe.privilege_level,
+            fleet_protocol::CapabilityPrivilegeLevelWire::Unprivileged
+        );
+        let capabilities = names
+            .iter()
+            .map(|name| fleet_domain::AgentCapability::parse(name).unwrap())
+            .collect();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let snapshot = fleet_domain::AgentCapabilitySnapshot::reported(
+            fleet_domain::AgentRuntimeProfile::new(
+                fleet_domain::PrivilegeLevel::Unprivileged,
+                None,
+                None,
+                capabilities,
+            ),
+            now,
+        );
+        let runbook = fleet_domain::parse_runbook_document("apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: public-template\nselector: role=web\nsteps:\n  - id: public-file\n    file.template:\n      dest: /private-test-fixture/value\n      content: public-value\n").unwrap();
+        assert_eq!(
+            fleet_application::catalog_execution::validate_catalog_runbook_capability(
+                Some(snapshot),
+                &runbook,
+                now
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn agent_capability_names_use_explicit_probe_input() {
         let probe = AgentCapabilityProbe {
             privilege_level: fleet_protocol::CapabilityPrivilegeLevelWire::SudoAvailable,
@@ -16220,12 +16384,16 @@ spec:
         let journal_client = worker.client();
         let sender = test_outbound_queue(4);
         let receiver = TestOutboundReceiver(sender.clone());
+        let journal_binding = Arc::new(Mutex::new(Some(journal_client.clone())));
         let task_state = AgentTaskSessionState {
+            storage: test_storage_runtime(&config, Arc::clone(&journal_binding)),
+            controller_storage_guard_supported: Arc::new(AtomicBool::new(true)),
+            secret_provider: None,
             busy: Arc::new(AtomicBool::new(true)),
             runtime: Arc::new(AgentTaskRuntimeState::default()),
             replay_guard: Arc::new(Mutex::new(fleet_runner::NonceReplayGuard::default())),
             controller_trust_bundle: Arc::new(Mutex::new(None)),
-            journal_client: Arc::new(Mutex::new(Some(journal_client.clone()))),
+            journal_client: journal_binding,
             delivery_identity: Arc::new(Mutex::new(Some(ControllerDeliveryIdentity {
                 namespace: namespace.clone(),
                 store_epoch: "e".repeat(64),
@@ -16383,6 +16551,10 @@ spec:
             epoch_millis() as u64,
             fleet_protocol::WirePayload::ReportReceipt(receipt.clone()),
         );
+        let task_state = test_task_session_state();
+        task_state
+            .controller_storage_guard_supported
+            .store(false, Ordering::SeqCst);
         delivery
             .handle_receipt(
                 &message,
@@ -16390,7 +16562,7 @@ spec:
                 &config,
                 &keys.public_key_hex,
                 "corr-task-rejected-reconnect",
-                &test_task_session_state(),
+                &task_state,
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -16469,12 +16641,16 @@ spec:
         let journal_client = worker.client();
         let sender = test_outbound_queue(8);
         let receiver = TestOutboundReceiver(sender.clone());
+        let journal_binding = Arc::new(Mutex::new(Some(journal_client.clone())));
         let task_state = AgentTaskSessionState {
+            storage: test_storage_runtime(&config, Arc::clone(&journal_binding)),
+            controller_storage_guard_supported: Arc::new(AtomicBool::new(true)),
+            secret_provider: None,
             busy: Arc::new(AtomicBool::new(true)),
             runtime: Arc::new(AgentTaskRuntimeState::default()),
             replay_guard: Arc::new(Mutex::new(fleet_runner::NonceReplayGuard::default())),
             controller_trust_bundle: Arc::new(Mutex::new(None)),
-            journal_client: Arc::new(Mutex::new(Some(journal_client.clone()))),
+            journal_client: journal_binding,
             delivery_identity: Arc::new(Mutex::new(Some(ControllerDeliveryIdentity {
                 namespace: namespace.clone(),
                 store_epoch: "e".repeat(64),
@@ -16500,6 +16676,7 @@ spec:
                 metrics: true,
                 log: true,
             },
+            &task_state.storage,
         )
         .unwrap();
 
@@ -16614,10 +16791,8 @@ spec:
         let worker = JournalWorker::spawn(repository, capacity, limits).unwrap();
         let journal = worker.client();
         let session = AgentTaskExecutionSession {
-            outbound_sender: &sender,
             config: &config,
             controller_public_key: "controller-public-key",
-            correlation_id: "corr-test",
             task_state: &task_state,
             journal_client: &journal,
             controller_namespace: &namespace,
@@ -17123,7 +17298,7 @@ spec:
         write_secure_file(&dir.join("agent_private.key"), "agent-private-key\n").unwrap();
 
         let config = read_agent_config(&config_path).unwrap();
-        let task_state = agent_task_session_state(&config).unwrap();
+        let task_state = agent_task_session_state(&config, Default::default()).unwrap();
         let bundle =
             agent_controller_signing_trust_bundle(&task_state, &config, "legacy-public-key")
                 .unwrap();
@@ -17186,7 +17361,7 @@ spec:
         .unwrap();
         write_secure_file(&dir.join("agent_private.key"), "agent-private-key\n").unwrap();
         let config = read_agent_config(&config_path).unwrap();
-        let task_state = agent_task_session_state(&config).unwrap();
+        let task_state = agent_task_session_state(&config, Default::default()).unwrap();
         let update = vec![fleet_protocol::ControllerSigningTrustEntryWire {
             fingerprint: "controller-fp-new".to_owned(),
             public_key: "controller-public-new".to_owned(),
@@ -17274,7 +17449,7 @@ spec:
         )
         .unwrap();
         let restarted_config = read_agent_config(&config_path).unwrap();
-        let task_state = agent_task_session_state(&restarted_config).unwrap();
+        let task_state = agent_task_session_state(&restarted_config, Default::default()).unwrap();
         let issued_at = UNIX_EPOCH + Duration::from_secs(20);
         let now = UNIX_EPOCH + Duration::from_secs(30);
         let envelope = signed_test_task_envelope(
@@ -17439,13 +17614,7 @@ spec:
                 .join("controller_trust_bundle.json"),
             controller_trust_bundle: None,
         };
-        let identity = fleet_controller::ControllerIdentityResponse {
-            controller_public_key: "controller-public-key-2".to_owned(),
-            controller_fingerprint: "controller-fp-2".to_owned(),
-            controller_signing_public_key: "controller-public-key-2".to_owned(),
-            controller_signing_fingerprint: "controller-fp-2".to_owned(),
-            tls_endpoint: fleet_controller::ControllerTlsEndpointResponse::default(),
-        };
+        let identity = agent_peer::parse_identity(r#"{"controller_public_key":"controller-public-key-2","controller_fingerprint":"controller-fp-2","controller_signing_public_key":"controller-public-key-2","controller_signing_fingerprint":"controller-fp-2"}"#).unwrap();
 
         assert!(matches!(
             validate_pinned_controller_identity(&config, &identity),
@@ -17569,7 +17738,11 @@ spec:
             task_id: fleet_domain::TaskId::new("task-queue").unwrap(),
             target_agent_id: fleet_domain::AgentId::new(agent_id).unwrap(),
             issued_at: UNIX_EPOCH + Duration::from_millis(1),
-            expires_at: fleet_domain::TaskExpiry::new(UNIX_EPOCH + Duration::from_secs(60)),
+            // Stable future time for already-verified adapter/subprocess fixtures.
+            // Expiry negatives supply an explicitly expired envelope separately.
+            expires_at: fleet_domain::TaskExpiry::new(
+                UNIX_EPOCH + Duration::from_secs(4_102_444_800),
+            ),
             nonce: fleet_domain::TaskNonce::new("nonce-queue").unwrap(),
             payload_hash: "hash-queue".to_owned(),
             signature: Some(fleet_domain::TaskSignature::new("signature-queue").unwrap()),
@@ -17629,13 +17802,26 @@ spec:
         }
     }
 
+    fn test_storage_runtime(
+        _config: &LocalAgentConfig,
+        _journal_client: Arc<Mutex<Option<fleet_agent::journal_worker::JournalClient>>>,
+    ) -> Arc<agent_storage::AgentStorageRuntime> {
+        // Adapter fixtures declare synthetic capacity explicitly. Actual paths,
+        // observation deadlines and logical-journal reads have separate tests.
+        storage_execution_tests::storage_fixture(1000).0
+    }
+
     fn test_task_session_state() -> AgentTaskSessionState {
+        let journal_client = Arc::new(Mutex::new(None));
         AgentTaskSessionState {
+            storage: test_storage_runtime(&test_agent_config(), Arc::clone(&journal_client)),
+            controller_storage_guard_supported: Arc::new(AtomicBool::new(true)),
+            secret_provider: None,
             busy: Arc::new(AtomicBool::new(false)),
             runtime: Arc::new(AgentTaskRuntimeState::default()),
             replay_guard: Arc::new(Mutex::new(fleet_runner::NonceReplayGuard::default())),
             controller_trust_bundle: Arc::new(Mutex::new(None)),
-            journal_client: Arc::new(Mutex::new(None)),
+            journal_client,
             delivery_identity: Arc::new(Mutex::new(None)),
         }
     }

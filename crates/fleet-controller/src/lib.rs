@@ -18,6 +18,7 @@ mod admin_job_write;
 #[cfg(test)]
 mod admin_kdf_bench;
 pub mod admin_password_worker;
+mod agent_storage_status;
 mod catalog_execution;
 pub mod catalog_fetch;
 #[cfg(all(test, unix))]
@@ -26,6 +27,14 @@ mod controller_lease_tests;
 mod dispatch_logging_tests;
 mod output_page;
 pub mod report_receipt;
+mod storage_http;
+mod storage_profile;
+mod storage_runtime;
+mod verification_worker;
+#[cfg(test)]
+use verification_worker::start_remediation_verification_worker_with_interval;
+use verification_worker::{notify_verification_recovery, start_remediation_verification_worker};
+mod store_observation;
 use fleet_application::assignment_recovery::{
     DEFAULT_ASSIGNMENT_RECOVERY_GRACE, RecoverUncertainAssignments,
     RecoverUncertainAssignmentsError, RecoverUncertainAssignmentsInput,
@@ -135,6 +144,9 @@ const ADMIN_INDEX_HTML: &str = include_str!("../../../web-admin/index.html");
 const ADMIN_STYLES_CSS: &str = include_str!("../../../web-admin/styles.css");
 const ADMIN_APP_JS: &str = include_str!("../../../web-admin/app.js");
 const ADMIN_API_CLIENT_JS: &str = include_str!("../../../web-admin/api-client.js");
+const ADMIN_STORAGE_VIEW_JS: &str = include_str!("../../../web-admin/storage-view.js");
+const ADMIN_STORAGE_PANEL_JS: &str = include_str!("../../../web-admin/storage-panel.js");
+const ADMIN_STORAGE_READER_JS: &str = include_str!("../../../web-admin/storage-reader.js");
 const ADMIN_ACCOUNTS_JS: &str = include_str!("../../../web-admin/admin-accounts.js");
 const ADMIN_JOB_OBSERVER_JS: &str = include_str!("../../../web-admin/job-observer.js");
 const ADMIN_JOB_OUTPUT_READER_JS: &str = include_str!("../../../web-admin/job-output-reader.js");
@@ -169,6 +181,7 @@ const AGENT_CLIENT_CERTIFICATE_MTLS_UNSUPPORTED: &str = "agent client certificat
 
 #[derive(Debug, Clone)]
 pub struct ControllerServerConfig {
+    pub storage_protection: fleet_application::storage_observation::StorageProtectionSettings,
     pub host: String,
     pub port: u16,
     pub external_url: Option<String>,
@@ -182,19 +195,43 @@ pub struct ControllerServerConfig {
 
 #[derive(Clone)]
 struct ControllerAppState {
+    storage: Option<Arc<storage_runtime::ControllerStorageContext>>,
     store: Arc<Mutex<ControllerStore>>,
     artifact_store: Arc<Mutex<LocalArtifactStore>>,
     identity: Arc<ControllerIdentity>,
     metadata: Arc<ControllerRuntimeMetadata>,
     sessions: Arc<Mutex<AgentSessionRegistry>>,
     catalog_sync_submitter: Option<CatalogSyncSubmitter>,
+    verification_recovery: Option<Arc<tokio::sync::Notify>>,
     admin_auth: Option<Arc<admin_http::AdminHttpRuntime>>,
+}
+
+struct ControllerRuntimeBootstrap {
+    config: ControllerServerConfig,
+    storage: Option<Arc<storage_runtime::ControllerStorageContext>>,
 }
 
 enum ControllerStore {
     Sqlite(SqliteStore),
     #[cfg(feature = "postgres")]
     Postgres(Box<std::cell::RefCell<PostgresStore>>),
+}
+
+impl fleet_application::secret_report_policy::ControllerReportSecretPolicyQuery
+    for ControllerStore
+{
+    type Error = fleet_store::StoreError;
+    fn stored_report_task(
+        &self,
+        key: &fleet_domain::delivery::ReportKey,
+    ) -> Result<Option<fleet_application::secret_report_policy::StoredReportTask>, Self::Error>
+    {
+        match self {
+            Self::Sqlite(store) => fleet_application::secret_report_policy::ControllerReportSecretPolicyQuery::stored_report_task(store, key),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => Err(report_delivery_postgres_unsupported()),
+        }
+    }
 }
 
 impl fleet_application::delivery::ControllerInboxRepository for ControllerStore {
@@ -323,6 +360,24 @@ impl fleet_application::delivery::ControllerInboxFinalRepository for ControllerS
                 )
             }
             #[cfg(feature = "postgres")]
+            Self::Postgres(_) => Err(report_delivery_postgres_unsupported()),
+        }
+    }
+}
+
+impl fleet_application::delivery::ControllerInboxArtifactFinalRepository for ControllerStore {
+    fn commit_final_effect_with_artifact_preparation(
+        &mut self,
+        effect: &fleet_application::delivery::ControllerInboxFinalEffect,
+        metadata: &[RenderedArtifactMetadata],
+        prepare: &mut dyn FnMut() -> Result<
+            Vec<fleet_application::delivery::ControllerPreparedArtifact>,
+            Self::Error,
+        >,
+    ) -> Result<fleet_application::delivery::InboxEffectOutcome, Self::Error> {
+        match self {
+            Self::Sqlite(store) => fleet_application::delivery::ControllerInboxArtifactFinalRepository::commit_final_effect_with_artifact_preparation(store,effect,metadata,prepare),
+            #[cfg(feature="postgres")]
             Self::Postgres(_) => Err(report_delivery_postgres_unsupported()),
         }
     }
@@ -806,6 +861,14 @@ impl<'a> From<&'a SqliteStore> for ControllerStoreRef<'a> {
 
 impl<'a> From<&'a std::sync::MutexGuard<'_, ControllerStore>> for ControllerStoreRef<'a> {
     fn from(store: &'a std::sync::MutexGuard<'_, ControllerStore>) -> Self {
+        (&**store).into()
+    }
+}
+
+impl<'a> From<&'a store_observation::ObservedGuard<'_, ControllerStore>>
+    for ControllerStoreRef<'a>
+{
+    fn from(store: &'a store_observation::ObservedGuard<'_, ControllerStore>) -> Self {
         (&**store).into()
     }
 }
@@ -2353,19 +2416,6 @@ impl ControllerStoreRef<'_> {
         }
     }
 
-    fn find_task_assignment_job_id(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<String>, fleet_store::StoreError> {
-        match self {
-            Self::Sqlite(store) => store.find_task_assignment_job_id(task_id),
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => {
-                self.with_postgres(|store| store.find_task_assignment_job_id(task_id))
-            }
-        }
-    }
-
     fn update_active_task_assignment_status(
         &self,
         task_id: &str,
@@ -2745,6 +2795,18 @@ impl ControllerStoreRef<'_> {
         }
     }
 
+    fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<RemediationRequestRecord>, fleet_store::StoreError> {
+        match self {
+            Self::Sqlite(store) => store.list_pending_remediation_verification_recovery_after(after,limit),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => self.with_postgres(|store| RemediationVerificationRecoveryRepository::list_pending_remediation_verification_recovery_after(store,after,limit)),
+        }
+    }
+
     fn list_pending_remediation_verification_resolution_records(
         &self,
         limit: usize,
@@ -3080,6 +3142,7 @@ pub struct AgentSessionHandle {
     queue_capacity: Option<usize>,
     controller_signing_trust_ack: Option<AgentControllerSigningTrustAck>,
     agent_certificate_lifecycle_ack: Option<AgentCertificateLifecycleRuntimeAck>,
+    storage_guard_profile: storage_profile::StorageGuardProfile,
 }
 
 impl AgentSessionHandle {
@@ -3101,6 +3164,7 @@ impl AgentSessionHandle {
             queue_capacity,
             controller_signing_trust_ack: None,
             agent_certificate_lifecycle_ack: None,
+            storage_guard_profile: storage_profile::StorageGuardProfile::Unknown,
         }
     }
 
@@ -3161,7 +3225,9 @@ pub struct AgentSessionRegistry {
 }
 
 impl AgentSessionRegistry {
-    pub fn register(&mut self, handle: AgentSessionHandle) -> AgentSessionRegisterOutcome {
+    pub fn register(&mut self, mut handle: AgentSessionHandle) -> AgentSessionRegisterOutcome {
+        // Registration never inherits support from a cloned or replaced handle.
+        handle.storage_guard_profile = storage_profile::StorageGuardProfile::Unknown;
         let replaced = self
             .sessions
             .insert(handle.agent_id.clone(), handle.clone());
@@ -3190,6 +3256,46 @@ impl AgentSessionRegistry {
 
     pub fn has_active_session(&self, agent_id: &str) -> bool {
         self.sessions.contains_key(agent_id)
+    }
+
+    fn supports_storage_guard(&self, agent_id: &str) -> bool {
+        self.sessions.get(agent_id).is_some_and(|handle| {
+            handle.storage_guard_profile == storage_profile::StorageGuardProfile::Supported
+        })
+    }
+
+    fn record_storage_profile(
+        &mut self,
+        agent_id: &str,
+        connection_id: &str,
+        message: &fleet_protocol::WireMessage,
+    ) -> bool {
+        let Some(profile) = storage_profile::from_message(agent_id, message) else {
+            return false;
+        };
+        let Some(handle) = self.sessions.get_mut(agent_id) else {
+            return false;
+        };
+        if handle.connection_id != connection_id {
+            return false;
+        }
+        handle.storage_guard_profile = profile;
+        profile == storage_profile::StorageGuardProfile::Supported
+    }
+
+    /// Called while holding the registry lock, so replacement cannot intervene
+    /// between checking the current peer and enqueueing its first execution.
+    /// Reports, receipts and control messages use the separate ungated send.
+    fn try_send_new_task(
+        &self,
+        agent_id: &str,
+        message: fleet_protocol::WireMessage,
+    ) -> Result<fleet_application::AssignmentDispatchSend, AgentSessionSendError> {
+        if !self.supports_storage_guard(agent_id) {
+            return Ok(fleet_application::AssignmentDispatchSend::DeferredPeer);
+        }
+        self.try_send(agent_id, message)?;
+        Ok(fleet_application::AssignmentDispatchSend::Sent)
     }
 
     pub fn try_send(
@@ -3492,6 +3598,8 @@ pub struct ControllerIdentityResponse {
     pub controller_signing_fingerprint: String,
     #[serde(default)]
     pub tls_endpoint: ControllerTlsEndpointResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_guard_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3865,6 +3973,8 @@ pub struct RemediationRequestResponse {
     pub approval_required: bool,
     pub risk_summary: String,
     pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_drift_report_id: Option<String>,
     /// Identifies whether this response is derived solely from persisted records.
     pub lifecycle_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4279,6 +4389,7 @@ pub struct AgentLogChunkPageResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatestDriftReportResponse {
+    pub report_id: String,
     pub agent_id: String,
     pub checked_at_ms: u64,
     pub agent_system_time_ms: u64,
@@ -4297,6 +4408,7 @@ pub struct LatestDriftReportResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftReportItemResponse {
+    pub report_id: String,
     pub agent_id: String,
     pub checked_at_ms: u64,
     pub agent_system_time_ms: u64,
@@ -4354,6 +4466,7 @@ pub enum ControllerError {
     DataLease(fleet_core::controller_data::ControllerDataError),
     Io(std::io::Error),
     Store(fleet_store::StoreError),
+    StorageAdmission(fleet_application::storage_admission::StorageAdmissionError),
     Protocol(fleet_protocol::ProtocolError),
     Json(String),
     Tls(String),
@@ -4369,6 +4482,7 @@ impl Display for ControllerError {
             Self::DataLease(error) => Display::fmt(error, formatter),
             Self::Io(error) => write!(formatter, "{error}"),
             Self::Store(error) => write!(formatter, "store error: {error:?}"),
+            Self::StorageAdmission(error) => Display::fmt(error, formatter),
             Self::Protocol(error) => write!(formatter, "{error}"),
             Self::Json(error) => write!(formatter, "json error: {error}"),
             Self::Tls(error) => write!(formatter, "tls error: {error}"),
@@ -4575,6 +4689,11 @@ where
     let mut store = open_controller_store(&database)?;
     let artifact_settings = controller_artifact_store_settings(&config)?;
     let artifact_store = open_controller_artifact_store(&artifact_settings)?;
+    let storage_owner =
+        storage_runtime::bootstrap(&database, &artifact_settings, config.storage_protection)?;
+    let storage = storage_owner
+        .as_ref()
+        .map(|owner| Arc::clone(&owner.context));
     let secret_provider_settings = controller_secret_provider_settings(&config);
     let secret_provider = build_controller_secret_provider(&secret_provider_settings, None)
         .map_err(|error| ControllerError::SecretProvider(error.to_string()))?;
@@ -4596,7 +4715,7 @@ where
         ControllerError::Json("administrator credential cleanup unavailable".to_owned())
     })?;
     let result = runtime.block_on(run_axum_controller_server(
-        config,
+        ControllerRuntimeBootstrap { config, storage },
         trust_settings,
         store,
         artifact_store,
@@ -4606,7 +4725,15 @@ where
     ));
     // Native CPU workers are always joined on the bootstrap thread, after HTTP shutdown.
     let stopped = password_worker.map(|worker| worker.shutdown()).transpose();
+    let storage_stopped = storage_owner
+        .map(|owner| owner.monitor.shutdown())
+        .transpose();
     result?;
+    storage_stopped.map_err(|_| {
+        ControllerError::Io(std::io::Error::other(
+            "controller storage observer shutdown failed",
+        ))
+    })?;
     stopped.map_err(|_| {
         ControllerError::Json("administrator authentication shutdown failed".to_owned())
     })?;
@@ -4614,7 +4741,7 @@ where
 }
 
 async fn run_axum_controller_server<F>(
-    config: ControllerServerConfig,
+    bootstrap: ControllerRuntimeBootstrap,
     trust_settings: ControllerTrustSettings,
     store: ControllerStore,
     artifact_store: LocalArtifactStore,
@@ -4625,6 +4752,7 @@ async fn run_axum_controller_server<F>(
 where
     F: Fn() -> bool + Send + Sync + 'static,
 {
+    let ControllerRuntimeBootstrap { config, storage } = bootstrap;
     ensure_agent_client_certificate_mtls_supported(trust_settings.agent_client_certificate())?;
     let tls_acceptor = trust_settings
         .tls_server()
@@ -4632,6 +4760,7 @@ where
         .transpose()?;
     let insecure_http_target = insecure_http_transport_target(&config);
     let mut state = ControllerAppState {
+        storage,
         store: Arc::new(Mutex::new(store)),
         artifact_store: Arc::new(Mutex::new(artifact_store)),
         identity: Arc::new(identity),
@@ -4659,17 +4788,29 @@ where
         }),
         sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
         catalog_sync_submitter: None,
+        verification_recovery: None,
         admin_auth,
     };
+    if let Some(storage) = &state.storage {
+        tracing::info!(
+            storage_block_bytes = storage.settings.admission_policy().block_bytes(),
+            storage_warn_bytes = storage.settings.admission_policy().warn_bytes(),
+            initial_observation_available = storage.client.latest().ok().flatten().is_some(),
+            "controller_storage_observer_started"
+        );
+    }
+    let verification_admission = storage_runtime::prepare_admission(state.storage.clone()).await;
     let recovery = recover_pending_remediation_verifications(
         &state,
         MAX_REMEDIATION_VERIFICATION_RECOVERY_BATCH,
+        &verification_admission,
     )?;
     tracing::info!(
         discovered = recovery.discovered,
         created = recovery.created,
         existing = recovery.existing,
         skipped = recovery.skipped,
+        deferred = recovery.deferred,
         "remediation_verification_startup_recovery_completed"
     );
     let resolution_recovery = recover_pending_remediation_verification_resolutions(
@@ -4749,7 +4890,13 @@ where
             Arc::clone(&state.sessions),
         )
     });
-    start_scheduled_drift_worker(state.store.clone(), state.identity.clone());
+    let verification_worker = start_remediation_verification_worker(state.clone());
+    state.verification_recovery = Some(verification_worker.notifier.clone());
+    let scheduled_drift_worker = start_scheduled_drift_worker(
+        state.store.clone(),
+        state.identity.clone(),
+        state.storage.clone(),
+    );
     start_controller_signing_staged_rollout_worker(
         state.store.clone(),
         state.sessions.clone(),
@@ -4783,6 +4930,8 @@ where
             .map_err(ControllerError::Io)
     };
 
+    let verification_shutdown = verification_worker.shutdown().await;
+    let scheduled_drift_shutdown = scheduled_drift_worker.shutdown().await;
     let assignment_recovery_shutdown = assignment_recovery_worker.shutdown().await;
     let pending_final_result_recovery_shutdown = match pending_final_result_recovery_worker {
         Some(worker) => Some(worker.shutdown().await),
@@ -4790,6 +4939,12 @@ where
     };
     catalog_sync_worker.shutdown().await;
     serve_result?;
+    verification_shutdown.map_err(|_| {
+        ControllerError::Json("verification worker did not shut down cleanly".into())
+    })?;
+    scheduled_drift_shutdown.map_err(|_| {
+        ControllerError::Json("scheduled drift worker did not shut down cleanly".to_owned())
+    })?;
     assignment_recovery_shutdown.map_err(|_| {
         ControllerError::Store(fleet_store::StoreError::Domain(
             "assignment recovery worker did not shut down cleanly".to_owned(),
@@ -4959,10 +5114,23 @@ async fn axum_http_dispatch(
             &state.metadata,
         ));
     }
+    if storage_http::is_read_request(&request) {
+        return axum_response_from_raw(&storage_http::handle(&request, &state));
+    }
+    let storage_admission =
+        if requires_new_job_storage_probe(&request) || requires_dispatch_storage_probe(&request) {
+            storage_runtime::prepare_admission(state.storage.clone()).await
+        } else {
+            storage_runtime::ControllerStorageAdmission::Unavailable
+        };
     if request.starts_with("POST /api/jobs/catalog-runbook ")
         || request.starts_with("POST /api/jobs/catalog-runbook?")
     {
-        return axum_response_from_raw(&catalog_execution::create_http(&request, &state));
+        return axum_response_from_raw(&catalog_execution::create_http(
+            &request,
+            &state,
+            &storage_admission,
+        ));
     }
     if request.starts_with("POST /api/catalog/sources ") {
         return match register_catalog_source_http(&request, &state) {
@@ -5003,13 +5171,14 @@ async fn axum_http_dispatch(
             ))
         })
         .and_then(|store| {
-            route_request_with_identity_and_sessions(
+            route_request_with_storage(
                 &request,
                 &store,
                 Some(&state.artifact_store),
                 &state.identity,
                 &state.metadata,
                 Some(&state.sessions),
+                &storage_admission,
             )
         });
 
@@ -5348,7 +5517,7 @@ async fn handle_agent_websocket_axum(
         store.mark_agent_online(&agent_id, SystemTime::now())?;
         audit_agent_session_started(&store, &agent_id, &connection_id)?;
     }
-    dispatch_pending_assignments_for_agent(&state, &agent_id, 1)?;
+    dispatch_pending_assignments_for_agent(&state, &agent_id, 1).await?;
 
     let read_loop = read_authenticated_agent_session_loop(
         &mut reader,
@@ -5450,7 +5619,7 @@ async fn read_task_data_until_close_axum(
             }
             Err(error) => return Err(error),
         };
-        {
+        let storage_profile_ready = {
             let mut sessions = lock_sessions(state)?;
             let seen_at = SystemTime::now();
             sessions.mark_seen(agent_id, connection_id, seen_at);
@@ -5464,7 +5633,8 @@ async fn read_task_data_until_close_axum(
             {
                 sessions.record_agent_certificate_lifecycle_ack(agent_id, connection_id, ack);
             }
-        }
+            sessions.record_storage_profile(agent_id, connection_id, &message)
+        };
         let report_receipt =
             if let fleet_protocol::WirePayload::TaskReport(report) = &message.payload {
                 let mut store = lock_store(state)?;
@@ -5518,12 +5688,30 @@ async fn read_task_data_until_close_axum(
             };
         if let Some(receipt) = report_receipt {
             queue_agent_session_message(outbound_sender, receipt)?;
+            if matches!(&message.payload, fleet_protocol::WirePayload::TaskReport(report) if report.class == fleet_protocol::delivery_v2::V2ReportClassWire::FinalResult)
+            {
+                notify_verification_recovery(state);
+            }
         } else if handle_agent_task_data_message_from_state(state, agent_id, message)? {
             return Ok(AgentSessionCloseReason::NormalShutdown);
         }
-        {
+        if storage_profile_ready {
+            // Scope this wakeup to the declaring Agent. Older unsupported peers
+            // can otherwise occupy the global bounded pending page indefinitely.
+            let _ = dispatch_pending_assignments_for_agent(state, agent_id, 100).await?;
+        } else {
+            // Stored report/receipt processing above is complete. A capacity
+            // refusal below is deferred output, never a report/session error.
+            let admission = storage_runtime::prepare_admission(state.storage.clone()).await;
             let store = lock_store(state)?;
-            let _ = dispatch_pending_assignments(&*store, &state.sessions, None, None, 100)?;
+            let _ = dispatch_pending_assignments(
+                &*store,
+                &state.sessions,
+                None,
+                None,
+                100,
+                &admission,
+            )?;
         }
     }
 }
@@ -5543,8 +5731,8 @@ fn handle_agent_task_data_message_from_state(
             Some(&state.artifact_store),
         )?
     };
-    if let Some(execution_job_id) = successful_job_id {
-        schedule_remediation_verification_after_success(state, agent_id, &execution_job_id)?;
+    if successful_job_id.is_some() {
+        notify_verification_recovery(state);
     }
     Ok(done)
 }
@@ -5566,28 +5754,6 @@ fn successful_task_result_job_id(message: &fleet_protocol::WireMessage) -> Optio
     }
 }
 
-fn schedule_remediation_verification_after_success(
-    state: &ControllerAppState,
-    actor: &str,
-    execution_job_id: &str,
-) -> Result<(), ControllerError> {
-    let remediation_id = {
-        let store = lock_store(state)?;
-        store
-            .store_ref()
-            .find_remediation_request_by_job_id_record(execution_job_id)?
-            .map(|record| record.id)
-    };
-    let Some(remediation_id) = remediation_id else {
-        return Ok(());
-    };
-    let output = create_remediation_verification_job(state, actor, remediation_id)
-        .map_err(map_create_remediation_verification_controller_error)?;
-    let store = lock_store(state)?;
-    let _ = dispatch_pending_assignments_for_created_job(&*store, &state.sessions, &output.job_id)?;
-    Ok(())
-}
-
 enum CreateRemediationVerificationControllerError {
     UseCase(
         CreateRemediationVerificationJobError<fleet_store::StoreError, fleet_core::IdentityError>,
@@ -5599,6 +5765,7 @@ fn create_remediation_verification_job(
     state: &ControllerAppState,
     actor: &str,
     remediation_id: String,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<
     fleet_application::CreateRemediationVerificationJobOutput,
     CreateRemediationVerificationControllerError,
@@ -5636,19 +5803,9 @@ fn create_remediation_verification_job(
                 expires_at: issued_at + Duration::from_secs(300),
                 nonce_prefix,
             },
+            storage,
         )
         .map_err(CreateRemediationVerificationControllerError::UseCase)
-    }
-}
-
-fn map_create_remediation_verification_controller_error(
-    error: CreateRemediationVerificationControllerError,
-) -> ControllerError {
-    match error {
-        CreateRemediationVerificationControllerError::UseCase(error) => {
-            map_create_remediation_verification_job_error(error)
-        }
-        CreateRemediationVerificationControllerError::Controller(error) => error,
     }
 }
 
@@ -5658,6 +5815,7 @@ struct RemediationVerificationRecoverySummary {
     created: usize,
     existing: usize,
     skipped: usize,
+    deferred: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -5667,10 +5825,25 @@ struct RemediationVerificationResolutionRecoverySummary {
     unchanged: usize,
 }
 
-/// Reconciles one bounded durable verification backlog before accepting controller traffic.
+#[derive(Clone, Copy)]
+enum VerificationRecoveryOrigin {
+    Startup,
+    Worker,
+}
+impl VerificationRecoveryOrigin {
+    fn actor(self) -> &'static str {
+        match self {
+            Self::Startup => "controller_startup_recovery",
+            Self::Worker => "controller_verification_worker",
+        }
+    }
+}
+
+/// A capacity refusal defers records without a skip audit or report failure.
 fn recover_pending_remediation_verifications(
     state: &ControllerAppState,
     limit: usize,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<RemediationVerificationRecoverySummary, ControllerError> {
     let records = {
         let store = lock_store(state)?;
@@ -5680,16 +5853,22 @@ fn recover_pending_remediation_verifications(
         ListPendingRemediationVerificationRecovery::execute(&repo, limit)
             .map_err(ControllerError::Store)?
     };
+    recover_verification_candidates(state, records, storage, VerificationRecoveryOrigin::Startup)
+}
+
+fn recover_verification_candidates(
+    state: &ControllerAppState,
+    records: Vec<RemediationRequestRecord>,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    origin: VerificationRecoveryOrigin,
+) -> Result<RemediationVerificationRecoverySummary, ControllerError> {
+    let actor = origin.actor();
     let mut summary = RemediationVerificationRecoverySummary {
         discovered: records.len(),
         ..Default::default()
     };
     for record in records {
-        match create_remediation_verification_job(
-            state,
-            "controller_startup_recovery",
-            record.id.clone(),
-        ) {
+        match create_remediation_verification_job(state, actor, record.id.clone(), storage) {
             Ok(output) => {
                 if output.created {
                     summary.created += 1;
@@ -5701,24 +5880,33 @@ fn recover_pending_remediation_verifications(
                     &*store,
                     &state.sessions,
                     &output.job_id,
+                    storage,
                 )?;
+            }
+            Err(CreateRemediationVerificationControllerError::UseCase(
+                CreateRemediationVerificationJobError::Storage(_),
+            )) => {
+                summary.deferred += 1;
+                break;
             }
             Err(CreateRemediationVerificationControllerError::UseCase(error)) => {
                 let Some(reason) = remediation_verification_recovery_skip_reason(&error) else {
                     return Err(map_create_remediation_verification_job_error(error));
                 };
-                let store = lock_store(state)?;
-                store.store_ref().write_audit_event(AuditEvent {
-                    category: AuditCategory::Policy,
-                    action: "remediation_verification_recovery_skipped".to_owned(),
-                    actor: AuditActor::new("controller_startup_recovery"),
-                    target: AuditTarget::new(record.agent_id),
-                    value: AuditValue::Plain(format!(
-                        "remediation_id={},reason={reason}",
-                        record.id
-                    )),
-                    occurred_at: SystemTime::now(),
-                })?;
+                if matches!(origin, VerificationRecoveryOrigin::Startup) {
+                    let store = lock_store(state)?;
+                    store.store_ref().write_audit_event(AuditEvent {
+                        category: AuditCategory::Policy,
+                        action: "remediation_verification_recovery_skipped".to_owned(),
+                        actor: AuditActor::new(actor),
+                        target: AuditTarget::new(record.agent_id),
+                        value: AuditValue::Plain(format!(
+                            "remediation_id={},reason={reason}",
+                            record.id
+                        )),
+                        occurred_at: SystemTime::now(),
+                    })?;
+                }
                 summary.skipped += 1;
             }
             Err(CreateRemediationVerificationControllerError::Controller(error)) => {
@@ -5784,6 +5972,11 @@ fn run_assignment_recovery_once(
                     "assignment recovery repository exceeded its batch limit".into(),
                 ))
             }
+            RecoverUncertainAssignmentsError::InvalidRemediationTransition => {
+                ControllerError::Store(fleet_store::StoreError::Domain(
+                    "invalid remediation recovery transition".into(),
+                ))
+            }
         }),
         #[cfg(feature = "postgres")]
         ControllerStore::Postgres(_) => Err(ControllerError::UnsupportedDatabaseBackend(
@@ -5829,6 +6022,7 @@ fn remediation_verification_recovery_skip_reason(
         CreateRemediationVerificationJobError::Domain(_) => Some("invalid_verification_task"),
         CreateRemediationVerificationJobError::Agent(_) => Some("invalid_target_agent"),
         CreateRemediationVerificationJobError::NotFound(_)
+        | CreateRemediationVerificationJobError::Storage(_)
         | CreateRemediationVerificationJobError::Repository(_)
         | CreateRemediationVerificationJobError::Sign(_) => None,
     }
@@ -5947,7 +6141,9 @@ fn close_reason_from_session_read_result(
 ) -> AgentSessionCloseReason {
     match result {
         Ok(reason) => *reason,
-        Err(ControllerError::Store(_)) => AgentSessionCloseReason::StoreError,
+        Err(ControllerError::Store(_)) | Err(ControllerError::StorageAdmission(_)) => {
+            AgentSessionCloseReason::StoreError
+        }
         Err(ControllerError::Json(error)) if error.contains("outbound queue is full") => {
             AgentSessionCloseReason::WriteQueueOverflow
         }
@@ -6196,33 +6392,23 @@ fn commit_authenticated_drift_evidence_report(
     }
 
     let [_, _, job_id, task_id, _] = key.parts();
-    let Some(provenance) = verified_drift_report_provenance(
+    let provenance = verified_drift_report_provenance(
         &store.store_ref(),
         authenticated_agent_id,
         Some(job_id),
         Some(task_id),
     )?
-    else {
-        audit_security(
-            &*store,
-            "websocket_drift_provenance_mismatch",
-            authenticated_agent_id,
-        )?;
-        return Err(ControllerError::Json(
-            "drift evidence provenance mismatch".to_owned(),
-        ));
-    };
+    .unwrap_or_else(DriftReportProvenance::uncorrelated);
     let status = match parsed.status {
         fleet_protocol::delivery_v2::V2DriftStatusWire::Compliant => DriftStatus::Compliant,
         fleet_protocol::delivery_v2::V2DriftStatusWire::Drifted => DriftStatus::Drifted,
         fleet_protocol::delivery_v2::V2DriftStatusWire::Unknown => DriftStatus::Unknown,
     };
-    let policy_id = provenance
-        .policy_id
-        .as_deref()
-        .ok_or_else(|| ControllerError::Json("drift policy provenance is missing".to_owned()))?;
     let drift_report = DriftReport {
-        policy_name: policy_id.to_owned(),
+        policy_name: provenance
+            .policy_id
+            .clone()
+            .unwrap_or_else(|| "agent-reported".to_owned()),
         severity: DriftSeverity::for_status(status.clone()),
         status,
         acknowledgement: DriftAcknowledgement::Open,
@@ -6245,7 +6431,19 @@ fn commit_authenticated_drift_evidence_report(
     )? {
         effect = effect.with_remediation_proposal(proposal);
     }
-    let outcome = CommitControllerInboxEvidence::execute(store, &effect)?;
+    let outcome = match CommitControllerInboxEvidence::execute(store, &effect) {
+        Err(fleet_store::StoreError::DriftEvidenceProvenanceMismatch) => {
+            audit_security(
+                &*store,
+                "websocket_drift_provenance_mismatch",
+                authenticated_agent_id,
+            )?;
+            return Err(ControllerError::Json(
+                "drift evidence provenance mismatch".to_owned(),
+            ));
+        }
+        result => result?,
+    };
     if matches!(
         outcome,
         InboxEffectOutcome::ConflictingBody | InboxEffectOutcome::NotStaged
@@ -6495,6 +6693,21 @@ fn commit_authenticated_task_lifecycle_report(
             }
             let reason_code = task_rejection_reason_code_to_str(reason_code).to_owned();
             let reason = fleet_core::redact_secret(&reason);
+            let [_, _, job_id, _, _] = key.parts();
+            let remediation_transition = match store
+                .store_ref()
+                .find_remediation_request_by_job_id_record(job_id)?
+            {
+                Some(record) => PrepareRemediationExecutionTransition::execute(
+                    record,
+                    job_id,
+                    RemediationExecutionTransition::Result(RemediationJobResultStatus::Failed),
+                    authenticated_agent_id,
+                    millis_to_system_time(signed_at_ms),
+                )
+                .map_err(ControllerError::Json)?,
+                None => None,
+            };
             CommitControllerInboxTaskRejected::execute(
                 store,
                 &ControllerInboxTaskRejectedEffect::new(
@@ -6503,7 +6716,8 @@ fn commit_authenticated_task_lifecycle_report(
                     reason_code,
                     reason,
                     millis_to_system_time(signed_at_ms),
-                ),
+                )
+                .with_remediation_transition(remediation_transition),
             )?
         }
     };
@@ -6724,8 +6938,9 @@ fn commit_authenticated_final_result_report_with_artifact_store(
     artifact_store: Option<&Mutex<LocalArtifactStore>>,
 ) -> Result<fleet_protocol::WireMessage, ControllerError> {
     use fleet_application::delivery::{
-        CommitControllerInboxFinal, ControllerInboxFinalEffect, ControllerInboxReport,
-        InboxEffectOutcome, InboxStageOutcome, StageControllerInboxReport,
+        CommitControllerInboxArtifactFinal, ControllerInboxFinalEffect, ControllerInboxReport,
+        ControllerPreparedRemediation, InboxEffectOutcome, InboxStageOutcome,
+        StageControllerInboxReport,
     };
     use fleet_domain::delivery::{ReportClass, ReportKey};
 
@@ -6757,6 +6972,53 @@ fn commit_authenticated_final_result_report_with_artifact_store(
             "truncated command output cannot be reported as succeeded".to_owned(),
         ));
     }
+    let delivery = store.store_ref().controller_delivery_identity()?;
+    match fleet_application::secret_report_policy::InspectControllerReportSecrets::execute(
+        store,
+        authenticated_agent_id,
+        &delivery.namespace,
+        &key,
+        parsed
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.content_bytes.is_some()),
+    ) {
+        Ok(fleet_application::secret_report_policy::ControllerReportSecretPolicy::SecretBodyOmitted)
+            if body.len() > fleet_domain::secret_preparation::SECRET_MAX_FINAL_BODY_BYTES => {
+            return Err(ControllerError::Json("secret metadata report exceeds size limit".to_owned()));
+        }
+        Ok(_) => {}
+        Err(fleet_application::secret_report_policy::SecretReportPolicyError::Repository(
+            error,
+        )) => {
+            return Err(ControllerError::Store(error));
+        }
+        Err(fleet_application::secret_report_policy::SecretReportPolicyError::IdentityMismatch) => {
+            audit_security(
+                &*store,
+                "websocket_task_report_identity_mismatch",
+                authenticated_agent_id,
+            )?;
+            return Err(ControllerError::Protocol(
+                fleet_protocol::ProtocolError::InvalidV2Payload(
+                    fleet_protocol::delivery_v2::V2ProtocolError::IdentityMismatch,
+                ),
+            ));
+        }
+        Err(
+            fleet_application::secret_report_policy::SecretReportPolicyError::UnknownAssignment,
+        ) => {
+            return Err(ControllerError::Store(
+                fleet_store::StoreError::AssignmentOwnershipMismatch,
+            ));
+        }
+        Err(error) => {
+            if matches!(error, fleet_application::secret_report_policy::SecretReportPolicyError::SecretBodyRejected) {
+                audit_security(&*store, "secret_report_body_rejected", authenticated_agent_id)?;
+            }
+            return Err(ControllerError::Json(error.to_string()));
+        }
+    }
     let artifact_metadata = validate_final_report_artifact_metadata(
         &parsed.artifacts,
         job_id,
@@ -6764,7 +7026,6 @@ fn commit_authenticated_final_result_report_with_artifact_store(
         task_id,
         SystemTime::UNIX_EPOCH + Duration::from_millis(signed_at_ms),
     )?;
-    let delivery = store.store_ref().controller_delivery_identity()?;
     let staged = StageControllerInboxReport::execute(
         store,
         authenticated_agent_id,
@@ -6829,26 +7090,69 @@ fn commit_authenticated_final_result_report_with_artifact_store(
             ));
         }
     }
-    let prepared_artifacts =
-        prepare_final_report_artifacts(&parsed.artifacts, artifact_metadata, artifact_store)?;
     let (status, _) = task_result_status_to_domain(parsed.status);
     let last_error = (parsed.status != fleet_protocol::TaskResultStatus::Succeeded)
         .then(|| task_result_last_error(parsed.exit_code, &parsed.reason));
-    let effect = ControllerInboxFinalEffect::new(
+    let occurred_at = SystemTime::UNIX_EPOCH + Duration::from_millis(signed_at_ms);
+    let mut effect = ControllerInboxFinalEffect::new(
         key.clone(),
         body,
         status,
-        SystemTime::UNIX_EPOCH + Duration::from_millis(signed_at_ms),
+        occurred_at,
         last_error,
-        prepared_artifacts.len(),
+        artifact_metadata.len(),
     )
     .with_output_summary(fleet_application::delivery::TaskOutputSummary::new(
         parsed.output.stdout_chunks,
         parsed.output.stderr_chunks,
         parsed.output.truncated,
-    ))
-    .with_prepared_artifacts(prepared_artifacts);
-    let outcome = CommitControllerInboxFinal::execute(store, &effect)?;
+    ));
+    if staged != InboxStageOutcome::AlreadyCommitted
+        && let Some(record) = store
+            .store_ref()
+            .find_remediation_request_by_job_id_record(job_id)?
+    {
+        let expected_status = record.status.clone();
+        let transition = RemediationExecutionTransition::Result(task_result_status_to_remediation(
+            parsed.status,
+        ));
+        if let Some((updated, audit)) = PrepareRemediationExecutionTransition::execute(
+            record,
+            job_id,
+            transition,
+            authenticated_agent_id,
+            occurred_at,
+        )
+        .map_err(ControllerError::Json)?
+        {
+            effect = effect.with_prepared_remediation(ControllerPreparedRemediation::new(
+                expected_status,
+                updated,
+                audit,
+            ));
+        }
+    }
+    let mut preparation_error = None;
+    let outcome = CommitControllerInboxArtifactFinal::execute(
+        store,
+        &effect,
+        &artifact_metadata,
+        &mut || {
+            prepare_final_report_artifacts(
+                &parsed.artifacts,
+                artifact_metadata.clone(),
+                artifact_store,
+            )
+            .map_err(|error| {
+                preparation_error = Some(error);
+                fleet_store::StoreError::Domain("artifact body preparation failed".to_owned())
+            })
+        },
+    );
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(preparation_error.unwrap_or(ControllerError::Store(error))),
+    };
     if matches!(
         outcome,
         InboxEffectOutcome::ConflictingBody | InboxEffectOutcome::NotStaged
@@ -6862,6 +7166,7 @@ fn commit_authenticated_final_result_report_with_artifact_store(
             fleet_protocol::ProtocolError::Json("task report effect was not committed".to_owned()),
         ));
     }
+    resolve_remediation_from_verification_evidence(store.store_ref(), job_id, task_id)?;
     let receipt = crate::report_receipt::issue_and_persist_stored_receipt(
         store,
         &delivery,
@@ -6895,9 +7200,7 @@ fn validate_final_report_artifact_metadata(
     artifacts
         .iter()
         .map(|artifact| {
-            if artifact.step_id.trim().is_empty()
-                || artifact.step_id.len() > 256
-                || artifact.step_id.chars().any(char::is_control)
+            if !fleet_domain::artifact_step_id_is_valid(&artifact.step_id)
                 || !ids.insert(artifact.artifact_id.as_str())
             {
                 return Err(ControllerError::Json(
@@ -7011,7 +7314,17 @@ impl PendingAssignmentDispatcher for ControllerPendingAssignmentDispatcher<'_> {
             .unwrap_or(false)
     }
 
-    fn dispatch(&mut self, assignment: &PendingTaskAssignment) -> Result<(), Self::Error> {
+    fn supports_storage_guard(&self, agent_id: &AgentId) -> bool {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.supports_storage_guard(agent_id.as_str()))
+            .unwrap_or(false)
+    }
+
+    fn dispatch(
+        &mut self,
+        assignment: &PendingTaskAssignment,
+    ) -> Result<fleet_application::AssignmentDispatchSend, Self::Error> {
         let message = pending_task_assignment_to_wire_message(assignment)?;
         self.sessions
             .lock()
@@ -7020,7 +7333,7 @@ impl PendingAssignmentDispatcher for ControllerPendingAssignmentDispatcher<'_> {
                     "session registry lock poisoned".to_owned(),
                 ))
             })?
-            .try_send(assignment.envelope.target_agent_id.as_str(), message)
+            .try_send_new_task(assignment.envelope.target_agent_id.as_str(), message)
             .map_err(|error| ControllerError::Json(error.to_string()))
     }
 }
@@ -7029,21 +7342,30 @@ fn dispatch_pending_assignments_for_created_job<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     sessions: &Arc<Mutex<AgentSessionRegistry>>,
     job_id: &str,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<DispatchPendingAssignmentsOutput, ControllerError> {
     let job_id =
         JobId::new(job_id.to_owned()).map_err(|error| ControllerError::Json(error.to_string()))?;
-    dispatch_pending_assignments(store, sessions, None, Some(job_id), 100)
+    dispatch_pending_assignments(store, sessions, None, Some(job_id), 100, storage)
 }
 
-fn dispatch_pending_assignments_for_agent(
+async fn dispatch_pending_assignments_for_agent(
     state: &ControllerAppState,
     agent_id: &str,
     limit: usize,
 ) -> Result<DispatchPendingAssignmentsOutput, ControllerError> {
     let agent_id = AgentId::new(agent_id.to_owned())
         .map_err(|error| ControllerError::Json(error.to_string()))?;
+    let admission = storage_runtime::prepare_admission(state.storage.clone()).await;
     let store = lock_store(state)?;
-    dispatch_pending_assignments(&*store, &state.sessions, Some(agent_id), None, limit)
+    dispatch_pending_assignments(
+        &*store,
+        &state.sessions,
+        Some(agent_id),
+        None,
+        limit,
+        &admission,
+    )
 }
 
 fn dispatch_pending_assignments<'a>(
@@ -7052,6 +7374,7 @@ fn dispatch_pending_assignments<'a>(
     agent_id: Option<AgentId>,
     job_id: Option<JobId>,
     limit: usize,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<DispatchPendingAssignmentsOutput, ControllerError> {
     let store = store.into();
     let started_at = Instant::now();
@@ -7076,11 +7399,18 @@ fn dispatch_pending_assignments<'a>(
             now: SystemTime::now(),
             limit,
         },
+        storage,
+        &SystemTime::now,
     )
     .map_err(|error| match error {
         fleet_application::DispatchPendingAssignmentsError::Repository(error)
         | fleet_application::DispatchPendingAssignmentsError::Audit(error) => {
             ControllerError::Store(error)
+        }
+        fleet_application::DispatchPendingAssignmentsError::InvalidRemediationTransition => {
+            ControllerError::Store(fleet_store::StoreError::Domain(
+                "invalid remediation expiration transition".into(),
+            ))
         }
     })?;
 
@@ -7093,6 +7423,9 @@ fn dispatch_pending_assignments<'a>(
                 dispatched_count = output.dispatched_count,
                 queued_count = output.queued_count,
                 failed_count = output.failed_count,
+                deferred_storage_count = output.deferred_storage_count,
+                deferred_peer_count = output.deferred_peer_count,
+                storage_reason = ?output.storage_reason,
                 skipped_concurrency_count = output.skipped_concurrency_count,
                 skipped_max_failures_count = output.skipped_max_failures_count,
                 skipped_expired_count = output.skipped_expired_count,
@@ -7129,8 +7462,8 @@ fn pending_task_assignment_to_wire_message(
 
 fn lock_store(
     state: &ControllerAppState,
-) -> Result<std::sync::MutexGuard<'_, ControllerStore>, ControllerError> {
-    state.store.lock().map_err(|_| {
+) -> Result<store_observation::ObservedGuard<'_, ControllerStore>, ControllerError> {
+    store_observation::lock(&state.store).map_err(|_| {
         ControllerError::Store(fleet_store::StoreError::Domain(
             "store lock poisoned".to_owned(),
         ))
@@ -7852,14 +8185,7 @@ fn handle_agent_task_data_message_with_artifact_store<'a>(
             });
             let (assignment_status, audit_action) = task_result_status_to_domain(result_status);
             let last_error = task_result_last_error(exit_code, &reason);
-            let remediation_status = match result_status {
-                fleet_protocol::TaskResultStatus::Succeeded => {
-                    RemediationJobResultStatus::Succeeded
-                }
-                fleet_protocol::TaskResultStatus::Failed => RemediationJobResultStatus::Failed,
-                fleet_protocol::TaskResultStatus::Canceled => RemediationJobResultStatus::Canceled,
-                fleet_protocol::TaskResultStatus::TimedOut => RemediationJobResultStatus::Expired,
-            };
+            let remediation_status = task_result_status_to_remediation(result_status);
             let changed = persist_task_execution_transition(
                 store,
                 TaskExecutionTransitionInput {
@@ -8172,13 +8498,22 @@ fn resolve_remediation_from_verification_evidence(
     else {
         return Ok(false);
     };
-    let Some(remediation_execution_completed_at) = execution_assignment.completed_at else {
+    let Some(execution_completed_at) = execution_assignment.completed_at else {
         return Ok(false);
     };
+    if execution_assignment.status != "succeeded" {
+        return Ok(false);
+    }
     let Some(evidence) = store.find_drift_report_by_correlation(verification_job_id, task_id)?
     else {
         return Ok(false);
     };
+    // The controller timestamps evidence on receipt. Reject observations older
+    // than the execution completion, while allowing equality at SQLite's
+    // second-level precision.
+    if evidence.checked_at < execution_completed_at {
+        return Ok(false);
+    }
     let Some(policy_id) = evidence.provenance.policy_id.clone() else {
         return Ok(false);
     };
@@ -8205,7 +8540,6 @@ fn resolve_remediation_from_verification_evidence(
             policy_version,
             status: evidence.report.status,
             checked_at: evidence.checked_at,
-            remediation_execution_completed_at,
             actor: "controller_verification_reconciler".to_owned(),
         },
     )
@@ -8522,6 +8856,17 @@ fn task_result_status_to_domain(
         fleet_protocol::TaskResultStatus::Failed => (AssignmentStatus::Failed, "job_failed"),
         fleet_protocol::TaskResultStatus::Canceled => (AssignmentStatus::Canceled, "job_canceled"),
         fleet_protocol::TaskResultStatus::TimedOut => (AssignmentStatus::Expired, "job_timed_out"),
+    }
+}
+
+fn task_result_status_to_remediation(
+    status: fleet_protocol::TaskResultStatus,
+) -> RemediationJobResultStatus {
+    match status {
+        fleet_protocol::TaskResultStatus::Succeeded => RemediationJobResultStatus::Succeeded,
+        fleet_protocol::TaskResultStatus::Failed => RemediationJobResultStatus::Failed,
+        fleet_protocol::TaskResultStatus::Canceled => RemediationJobResultStatus::Canceled,
+        fleet_protocol::TaskResultStatus::TimedOut => RemediationJobResultStatus::Expired,
     }
 }
 
@@ -8931,6 +9276,42 @@ struct CatalogSyncWorker<F> {
 struct AssignmentRecoveryWorker {
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct ScheduledDriftWorker {
+    shutdown: oneshot::Sender<()>,
+    cancelled: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScheduledDriftWorker {
+    async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
+        self.cancelled.store(true, Ordering::Release);
+        let _ = self.shutdown.send(());
+        self.task.await
+    }
+}
+
+/// Cancellation may refuse only a new Job, including a producer pass that
+/// waited for the store lock. It never cancels an already committed execution.
+struct CancellableStorageAdmission {
+    storage: storage_runtime::ControllerStorageAdmission,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl fleet_application::storage_admission::NewWorkStorageCheck for CancellableStorageAdmission {
+    fn check_new_work(
+        &self,
+    ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(
+                fleet_application::storage_admission::StorageAdmissionError::new(
+                    fleet_domain::storage_pressure::CapacityBlockReason::Unavailable,
+                ),
+            );
+        }
+        self.storage.check_new_work()
+    }
 }
 
 struct PendingFinalResultRecoveryWorker {
@@ -9529,17 +9910,62 @@ where
 fn start_scheduled_drift_worker(
     store: Arc<Mutex<ControllerStore>>,
     identity: Arc<ControllerIdentity>,
-) {
-    tokio::spawn(async move {
+    storage: Option<Arc<storage_runtime::ControllerStorageContext>>,
+) -> ScheduledDriftWorker {
+    start_scheduled_drift_worker_with_interval(
+        store,
+        identity,
+        storage,
+        SCHEDULED_DRIFT_WORKER_INTERVAL,
+    )
+}
+
+fn start_scheduled_drift_worker_with_interval(
+    store: Arc<Mutex<ControllerStore>>,
+    identity: Arc<ControllerIdentity>,
+    storage: Option<Arc<storage_runtime::ControllerStorageContext>>,
+    interval: Duration,
+) -> ScheduledDriftWorker {
+    let (shutdown, mut shutdown_receiver) = oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let task = tokio::spawn(async move {
         tracing::info!("scheduled_drift_worker_started");
         loop {
-            tokio::time::sleep(SCHEDULED_DRIFT_WORKER_INTERVAL).await;
-            let result = {
-                let Ok(store) = store.lock() else {
-                    tracing::error!("scheduled_drift_worker_failed reason=store_lock_poisoned");
-                    continue;
-                };
-                run_due_scheduled_drift_once(&store, identity.as_ref(), SystemTime::now())
+            tokio::select! {
+                _ = &mut shutdown_receiver => break,
+                _ = tokio::time::sleep(interval) => {}
+            }
+            // Physical I/O and its bounded wait finish before a DB lock is taken.
+            let admission = CancellableStorageAdmission {
+                storage: storage_runtime::prepare_admission(storage.clone()).await,
+                cancelled: worker_cancelled.clone(),
+            };
+            let pass_store = store.clone();
+            let pass_identity = identity.clone();
+            // Always join an in-flight pass; cancellation is rechecked inside
+            // the canonical transaction rather than detaching blocking work.
+            let result = tokio::task::spawn_blocking(move || {
+                use fleet_application::storage_admission::NewWorkStorageCheck;
+                admission
+                    .check_new_work()
+                    .map_err(ControllerError::StorageAdmission)?;
+                let store = pass_store.lock().map_err(|_| {
+                    ControllerError::Json("scheduled drift store unavailable".to_owned())
+                })?;
+                run_due_scheduled_drift_once(
+                    &store,
+                    pass_identity.as_ref(),
+                    SystemTime::now(),
+                    &admission,
+                )
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(ControllerError::Json(
+                    "scheduled drift pass unavailable".to_owned(),
+                )),
             };
             match result {
                 Ok(output)
@@ -9555,12 +9981,21 @@ fn start_scheduled_drift_worker(
                     );
                 }
                 Ok(_) => {}
+                Err(ControllerError::StorageAdmission(error)) => {
+                    tracing::debug!(reason = %error, "scheduled_drift_storage_deferred");
+                }
                 Err(error) => {
                     tracing::error!(error = %error, "scheduled_drift_worker_failed");
                 }
             }
         }
+        tracing::info!("scheduled_drift_worker_stopped");
     });
+    ScheduledDriftWorker {
+        shutdown,
+        cancelled,
+        task,
+    }
 }
 
 fn start_controller_signing_staged_rollout_worker(
@@ -9686,6 +10121,18 @@ fn route_request_with_artifact_store(
     )
 }
 
+#[cfg(test)]
+struct TestAllowStorage;
+#[cfg(test)]
+impl fleet_application::storage_admission::NewWorkStorageCheck for TestAllowStorage {
+    fn check_new_work(
+        &self,
+    ) -> Result<(), fleet_application::storage_admission::StorageAdmissionError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn route_request_with_identity_and_sessions<'a>(
     request: &str,
     store: impl Into<ControllerStoreRef<'a>> + Copy,
@@ -9693,6 +10140,26 @@ fn route_request_with_identity_and_sessions<'a>(
     identity: &ControllerIdentity,
     metadata: &ControllerRuntimeMetadata,
     sessions: Option<&Arc<Mutex<AgentSessionRegistry>>>,
+) -> Result<String, ControllerError> {
+    route_request_with_storage(
+        request,
+        store,
+        artifact_store,
+        identity,
+        metadata,
+        sessions,
+        &TestAllowStorage,
+    )
+}
+
+fn route_request_with_storage<'a>(
+    request: &str,
+    store: impl Into<ControllerStoreRef<'a>> + Copy,
+    artifact_store: Option<&Mutex<LocalArtifactStore>>,
+    identity: &ControllerIdentity,
+    metadata: &ControllerRuntimeMetadata,
+    sessions: Option<&Arc<Mutex<AgentSessionRegistry>>>,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<String, ControllerError> {
     let store = store.into();
     let Some(request_line) = request.lines().next() else {
@@ -9708,7 +10175,12 @@ fn route_request_with_identity_and_sessions<'a>(
     let catalog_sync_status_request = method == "GET"
         && route_path.starts_with("/api/catalog/sources/")
         && route_path.contains("/sync-operations/");
-    let no_store_read = output_page_request || catalog_sync_status_request;
+    let no_store_read = output_page_request
+        || catalog_sync_status_request
+        || (method == "GET" && route_path == "/api/storage")
+        || (method == "GET"
+            && route_path.starts_with("/api/agents/")
+            && route_path.ends_with("/metrics/latest"));
 
     if method == "GET" && route_path == "/healthz" {
         return Ok(response(200, "application/json", "{\"status\":\"ok\"}\n"));
@@ -9787,6 +10259,7 @@ fn route_request_with_identity_and_sessions<'a>(
         .unwrap_or("anonymous");
 
     match (method, route_path) {
+        ("GET", "/api/storage") => Ok(storage_http::read_response(None)),
         ("POST", "/api/agents/enroll") => {
             match enroll_agent(request_body(request), store, identity) {
                 Ok(body) => Ok(response(201, "application/json", &format!("{body}\n"))),
@@ -9956,13 +10429,14 @@ fn route_request_with_identity_and_sessions<'a>(
             let Some(context) = admin_context.as_ref() else {
                 return Ok(admin_http::error_response((401, "unauthorized")));
             };
-            match create_command_job(request_body(request), store, identity, context) {
+            match create_command_job(request_body(request), store, identity, context, storage) {
                 Ok(output) => {
                     if let Some(sessions) = sessions {
                         dispatch_pending_assignments_for_created_job(
                             store,
                             sessions,
                             &output.job_id,
+                            storage,
                         )?;
                     }
                     Ok(response(
@@ -9984,6 +10458,9 @@ fn route_request_with_identity_and_sessions<'a>(
                 Err(CreateCommandJobHttpError::Authorization(error)) => Ok(
                     admin_http::error_response(admin_http::failure(error, "session_limit")),
                 ),
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
+                }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
         }
@@ -9995,6 +10472,7 @@ fn route_request_with_identity_and_sessions<'a>(
                 admin_context
                     .as_ref()
                     .ok_or_else(|| ControllerError::Json("unauthorized".to_owned()))?,
+                storage,
             ) {
                 Ok(output) => {
                     if let Some(sessions) = sessions {
@@ -10002,6 +10480,7 @@ fn route_request_with_identity_and_sessions<'a>(
                             store,
                             sessions,
                             &output.job_id,
+                            storage,
                         )?;
                     }
                     Ok(response(
@@ -10023,6 +10502,9 @@ fn route_request_with_identity_and_sessions<'a>(
                 Err(CreateCommandJobHttpError::Authorization(error)) => Ok(
                     admin_http::error_response(admin_http::failure(error, "session_limit")),
                 ),
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
+                }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
         }
@@ -10034,6 +10516,7 @@ fn route_request_with_identity_and_sessions<'a>(
                 admin_context
                     .as_ref()
                     .ok_or_else(|| ControllerError::Json("unauthorized".to_owned()))?,
+                storage,
             ) {
                 Ok(output) => {
                     if let Some(sessions) = sessions {
@@ -10041,6 +10524,7 @@ fn route_request_with_identity_and_sessions<'a>(
                             store,
                             sessions,
                             &output.job_id,
+                            storage,
                         )?;
                     }
                     Ok(response(
@@ -10062,6 +10546,9 @@ fn route_request_with_identity_and_sessions<'a>(
                 Err(CreateCommandJobHttpError::Authorization(error)) => Ok(
                     admin_http::error_response(admin_http::failure(error, "session_limit")),
                 ),
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
+                }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
         }
@@ -10090,6 +10577,9 @@ fn route_request_with_identity_and_sessions<'a>(
             )),
             Err(CreateCommandJobHttpError::Conflict(_)) => {
                 Ok(admin_http::error_response((409, "state_conflict")))
+            }
+            Err(CreateCommandJobHttpError::Storage(error)) => {
+                Ok(storage_runtime::rejection_response(error))
             }
             Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
         },
@@ -10141,10 +10631,13 @@ fn route_request_with_identity_and_sessions<'a>(
                 admin_context
                     .as_ref()
                     .ok_or_else(|| ControllerError::Json("unauthorized".to_owned()))?,
+                storage,
             ) {
                 Ok((body, job_id)) => {
                     if let Some(sessions) = sessions {
-                        dispatch_pending_assignments_for_created_job(store, sessions, &job_id)?;
+                        dispatch_pending_assignments_for_created_job(
+                            store, sessions, &job_id, storage,
+                        )?;
                     }
                     Ok(response(200, "application/json", &format!("{body}\n")))
                 }
@@ -10197,7 +10690,9 @@ fn route_request_with_identity_and_sessions<'a>(
             ) {
                 Ok(Some((body, job_id))) => {
                     if let Some(sessions) = sessions {
-                        dispatch_pending_assignments_for_created_job(store, sessions, &job_id)?;
+                        dispatch_pending_assignments_for_created_job(
+                            store, sessions, &job_id, storage,
+                        )?;
                     }
                     Ok(response(200, "application/json", &format!("{body}\n")))
                 }
@@ -10219,6 +10714,9 @@ fn route_request_with_identity_and_sessions<'a>(
                     "application/json",
                     "{\"error\":\"state_conflict\"}\n",
                 )),
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
+                }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
         }
@@ -10254,6 +10752,9 @@ fn route_request_with_identity_and_sessions<'a>(
                     "application/json",
                     "{\"error\":\"state_conflict\"}\n",
                 )),
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
+                }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
         }
@@ -10325,6 +10826,9 @@ fn route_request_with_identity_and_sessions<'a>(
                 ),
                 Err(CreateCommandJobHttpError::Conflict(_)) => {
                     Ok(admin_http::error_response((409, "state_conflict")))
+                }
+                Err(CreateCommandJobHttpError::Storage(error)) => {
+                    Ok(storage_runtime::rejection_response(error))
                 }
                 Err(CreateCommandJobHttpError::Internal(error)) => Err(error),
             }
@@ -10535,8 +11039,12 @@ fn route_request_with_identity_and_sessions<'a>(
                 .trim_end_matches("/metrics/latest")
                 .trim_end_matches('/');
             match latest_metrics(agent_id, store)? {
-                Some(body) => Ok(response(200, "application/json", &format!("{body}\n"))),
-                None => Ok(response(200, "application/json", "null\n")),
+                Some(body) => Ok(no_store(response(
+                    200,
+                    "application/json",
+                    &format!("{body}\n"),
+                ))),
+                None => Ok(no_store(response(200, "application/json", "null\n"))),
             }
         }
         ("GET", path) if path.starts_with("/api/agents/") && path.ends_with("/metrics") => {
@@ -10697,6 +11205,7 @@ fn controller_identity_response(
             external_url: metadata.external_url.clone(),
             tls_enabled: metadata.tls_enabled,
         },
+        storage_guard_profile: Some(fleet_protocol::FLEET_STORAGE_PROFILE.to_owned()),
     }
 }
 
@@ -12014,6 +12523,21 @@ fn admin_static_response(path: &str) -> String {
         }
         "/admin/styles.css" => response(200, "text/css; charset=utf-8", ADMIN_STYLES_CSS),
         "/admin/app.js" => response(200, "application/javascript; charset=utf-8", ADMIN_APP_JS),
+        "/admin/storage-view.js" => response(
+            200,
+            "application/javascript; charset=utf-8",
+            ADMIN_STORAGE_VIEW_JS,
+        ),
+        "/admin/storage-panel.js" => response(
+            200,
+            "application/javascript; charset=utf-8",
+            ADMIN_STORAGE_PANEL_JS,
+        ),
+        "/admin/storage-reader.js" => response(
+            200,
+            "application/javascript; charset=utf-8",
+            ADMIN_STORAGE_READER_JS,
+        ),
         "/admin/api-client.js" => response(
             200,
             "application/javascript; charset=utf-8",
@@ -12056,6 +12580,52 @@ fn admin_static_response(path: &str) -> String {
         ),
         _ => response(404, "application/json", "{\"error\":\"not_found\"}\n"),
     }
+}
+
+fn requires_new_job_storage_probe(request: &str) -> bool {
+    [
+        "POST /api/jobs/command ",
+        "POST /api/jobs/command?",
+        "POST /api/jobs/runbook ",
+        "POST /api/jobs/runbook?",
+        "POST /api/jobs/drift-check ",
+        "POST /api/jobs/drift-check?",
+        "POST /api/jobs/catalog-runbook ",
+        "POST /api/jobs/catalog-runbook?",
+    ]
+    .iter()
+    .any(|prefix| request.starts_with(prefix))
+        || is_remediation_job_creation_request(request)
+}
+
+fn requires_dispatch_storage_probe(request: &str) -> bool {
+    let Some(line) = request.lines().next() else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("POST") {
+        return false;
+    }
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    let path = path_without_query(path);
+    path.starts_with("/api/approvals/") && path.ends_with("/approve")
+}
+
+fn is_remediation_job_creation_request(request: &str) -> bool {
+    let Some(line) = request.lines().next() else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("POST") {
+        return false;
+    }
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    let path = path_without_query(path);
+    path.starts_with("/api/remediations/") && path.ends_with("/approve")
 }
 
 fn path_without_query(path: &str) -> &str {
@@ -12155,11 +12725,13 @@ fn next_snapshot_cursor(last_cursor: Option<SnapshotPageCursor>, has_more: bool)
 enum CreateCommandJobHttpError {
     BadRequest(String),
     Conflict(String),
+    Storage(fleet_application::storage_admission::StorageAdmissionError),
     Authorization(fleet_application::admin_identity::AdminAccessError),
     Internal(ControllerError),
 }
 
 enum RemediationHttpError {
+    Storage(fleet_application::storage_admission::StorageAdmissionError),
     Authorization(fleet_application::admin_identity::AdminAccessError),
     BadRequest(String),
     NotFound,
@@ -12347,6 +12919,7 @@ fn create_command_job<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     identity: &ControllerIdentity,
     actor: &AdminRequestContext,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<CreateJobHttpOutput, CreateCommandJobHttpError> {
     let mut store = store.into();
     let owner = admin_password_worker::AdminAuthRequest::new(
@@ -12410,6 +12983,7 @@ fn create_command_job<'a>(
         &mut signer,
         input,
         &metadata,
+        storage,
     )
     .map_err(admin_job_write::command_error)?;
     let body = serde_json::to_string(&CreateCommandJobResponse {
@@ -12434,6 +13008,7 @@ fn create_drift_check_job<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     identity: &ControllerIdentity,
     actor: &AdminRequestContext,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<CreateJobHttpOutput, CreateCommandJobHttpError> {
     let mut store = store.into();
     let owner = admin_password_worker::AdminAuthRequest::new(
@@ -12498,6 +13073,7 @@ fn create_drift_check_job<'a>(
         &mut signer,
         input,
         &metadata,
+        storage,
     )
     .map_err(admin_job_write::structured_error)?;
     let body = serde_json::to_string(&CreateDriftCheckJobResponse {
@@ -12522,6 +13098,7 @@ fn create_runbook_job<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     identity: &ControllerIdentity,
     actor: &AdminRequestContext,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<CreateJobHttpOutput, CreateCommandJobHttpError> {
     let mut store = store.into();
     let owner = admin_password_worker::AdminAuthRequest::new(
@@ -12581,6 +13158,7 @@ fn create_runbook_job<'a>(
         &mut signer,
         input,
         &metadata,
+        storage,
     )
     .map_err(admin_job_write::structured_error)?;
     let body = serde_json::to_string(&CreateRunbookJobResponse {
@@ -13733,6 +14311,7 @@ fn run_due_scheduled_drift_once<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     identity: &ControllerIdentity,
     now: SystemTime,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<fleet_application::RunDueScheduledDriftOutput, ControllerError> {
     let store = store.into();
     let mut repo = ControllerJobRepository { store };
@@ -13755,6 +14334,7 @@ fn run_due_scheduled_drift_once<'a>(
             job_id_prefix: "scheduled-drift".to_owned(),
             nonce_prefix: "scheduled-drift-nonce".to_owned(),
         },
+        storage,
     )
     .map_err(map_run_due_scheduled_drift_error)
 }
@@ -14240,6 +14820,9 @@ fn remediation_response(record: RemediationRequestRecord) -> RemediationRequestR
         approval_required: record.approval_required,
         risk_summary: record.risk_summary,
         job_id: record.job_id,
+        origin_drift_report_id: record
+            .origin_drift_report_id
+            .map(|id| id.as_i64().to_string()),
         lifecycle_source: "persisted".to_owned(),
         verification_job_id: None,
         verification_assignment_status: None,
@@ -14382,6 +14965,7 @@ fn approve_remediation_job<'a>(
     store: impl Into<ControllerStoreRef<'a>> + Copy,
     identity: &ControllerIdentity,
     actor: &AdminRequestContext,
+    storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
 ) -> Result<(String, String), RemediationHttpError> {
     let mut store = store.into();
     let owner = admin_password_worker::AdminAuthRequest::new(
@@ -14423,6 +15007,7 @@ fn approve_remediation_job<'a>(
             expires_at,
             nonce_prefix,
         },
+        storage,
     )
     .map_err(admin_job_write::remediation_error)?;
     let body = serde_json::to_string(&ApproveRemediationJobResponse {
@@ -14668,8 +15253,14 @@ fn latest_metrics<'a>(
     let Some(snapshot) = GetLatestMetrics::execute(&repo, agent_id)? else {
         return Ok(None);
     };
-    let body = serde_json::from_str(&snapshot.body)
+    let mut body: serde_json::Value = serde_json::from_str(&snapshot.body)
         .map_err(|error| ControllerError::Json(error.to_string()))?;
+    if let Some(object) = body.as_object_mut() {
+        object.insert(
+            "fleet_storage".to_owned(),
+            agent_storage_status::latest_namespace(&snapshot.body, SystemTime::now()),
+        );
+    }
     serde_json::to_string(&LatestMetricsResponse {
         agent_id: snapshot.agent_id,
         collected_at_ms: system_time_to_millis(snapshot.collected_at),
@@ -14756,6 +15347,7 @@ fn latest_drift_report<'a>(
         return Ok(None);
     };
     serde_json::to_string(&LatestDriftReportResponse {
+        report_id: record.id.as_i64().to_string(),
         agent_id: record.agent_id,
         checked_at_ms: system_time_to_millis(record.checked_at),
         agent_system_time_ms: system_time_to_millis(record.checked_at),
@@ -14798,6 +15390,7 @@ fn list_drift_reports<'a>(
     let items = reports
         .into_iter()
         .map(|record| DriftReportItemResponse {
+            report_id: record.id.as_i64().to_string(),
             agent_id: record.agent_id,
             checked_at_ms: system_time_to_millis(record.checked_at),
             agent_system_time_ms: system_time_to_millis(record.checked_at),
@@ -15146,6 +15739,9 @@ fn map_create_remediation_verification_job_error(
     >,
 ) -> ControllerError {
     match error {
+        CreateRemediationVerificationJobError::Storage(error) => {
+            ControllerError::StorageAdmission(error)
+        }
         CreateRemediationVerificationJobError::NotFound(_) => {
             ControllerError::Store(fleet_store::StoreError::NotFound)
         }
@@ -15172,6 +15768,7 @@ fn map_create_remediation_verification_job_error(
 
 fn remediation_http_error_response(error: RemediationHttpError) -> Result<String, ControllerError> {
     match error {
+        RemediationHttpError::Storage(error) => Ok(storage_runtime::rejection_response(error)),
         RemediationHttpError::Authorization(error) => Ok(admin_http::error_response(
             admin_http::failure(error, "credential_limit"),
         )),
@@ -15237,6 +15834,7 @@ fn map_run_due_scheduled_drift_error(
     >,
 ) -> ControllerError {
     match error {
+        RunDueScheduledDriftError::Storage(error) => ControllerError::StorageAdmission(error),
         RunDueScheduledDriftError::Domain(message) => ControllerError::Json(message),
         RunDueScheduledDriftError::Repository(error) | RunDueScheduledDriftError::Audit(error) => {
             ControllerError::Store(error)
@@ -16096,6 +16694,29 @@ impl RemediationRequestRepository for ControllerJobRepository<'_> {
 }
 
 impl RemediationVerificationJobRepository for ControllerJobRepository<'_> {
+    fn commit_new_remediation_verification_job(
+        &mut self,
+        input: RemediationVerificationJobPersistenceInput,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<
+        RemediationVerificationJobSave,
+        fleet_application::storage_admission::NewJobCommitError<fleet_store::StoreError>,
+    > {
+        match self.store {
+            ControllerStoreRef::Sqlite(store) => {
+                store.commit_new_remediation_verification_job_record(&input, storage)
+            }
+            #[cfg(feature = "postgres")]
+            ControllerStoreRef::Postgres(store) => store
+                .try_borrow_mut()
+                .map_err(|_| {
+                    fleet_application::storage_admission::NewJobCommitError::Repository(
+                        fleet_store::StoreError::Domain("verification store unavailable".into()),
+                    )
+                })?
+                .commit_new_remediation_verification_job_record(&input, storage),
+        }
+    }
     fn find_remediation_verification_job(
         &self,
         remediation_id: &str,
@@ -16135,6 +16756,15 @@ impl RemediationVerificationResolutionRepository for ControllerJobRepository<'_>
 
 impl RemediationVerificationRecoveryRepository for ControllerJobRepository<'_> {
     type Error = fleet_store::StoreError;
+
+    fn list_pending_remediation_verification_recovery_after(
+        &self,
+        after: Option<&fleet_application::RemediationVerificationRecoveryPosition>,
+        limit: usize,
+    ) -> Result<Vec<RemediationRequestRecord>, Self::Error> {
+        self.store
+            .list_pending_remediation_verification_recovery_after(after, limit)
+    }
 
     fn list_pending_remediation_verification_recovery(
         &self,
@@ -16226,6 +16856,36 @@ impl CommandJobRepository for ControllerJobRepository<'_> {
 }
 
 impl fleet_application::DriftCheckJobRepository for ControllerJobRepository<'_> {
+    fn commit_new_drift_check_job(
+        &mut self,
+        job: Job,
+        task: &fleet_domain::DriftCheckTask,
+        assignments: &[TaskEnvelope],
+        provenance: Option<&fleet_domain::DriftJobProvenance>,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+    ) -> Result<(), fleet_application::storage_admission::NewJobCommitError<fleet_store::StoreError>>
+    {
+        #[cfg(feature = "postgres")]
+        use fleet_application::storage_admission::NewJobCommitError;
+        match self.store {
+            ControllerStoreRef::Sqlite(store) => store.commit_new_drift_check_job_record(
+                &job,
+                task,
+                assignments,
+                provenance,
+                storage,
+            ),
+            #[cfg(feature = "postgres")]
+            ControllerStoreRef::Postgres(store) => store
+                .try_borrow_mut()
+                .map_err(|_| {
+                    NewJobCommitError::Repository(fleet_store::StoreError::Domain(
+                        "trusted drift store unavailable".to_owned(),
+                    ))
+                })?
+                .commit_new_drift_check_job_record(&job, task, assignments, provenance, storage),
+        }
+    }
     fn save_drift_check_job(
         &mut self,
         job: Job,
@@ -16299,6 +16959,26 @@ impl RunbookJobRepository for ControllerJobRepository<'_> {
 impl DispatchAssignmentRepository for ControllerJobRepository<'_> {
     type Error = fleet_store::StoreError;
 
+    fn claim_new_assignment_for_dispatch(
+        &mut self,
+        envelope: &TaskEnvelope,
+        storage: &dyn fleet_application::storage_admission::NewWorkStorageCheck,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<fleet_application::AssignmentDispatchClaim, Self::Error> {
+        match self.store {
+            ControllerStoreRef::Sqlite(store) => {
+                store.claim_new_task_assignment_for_dispatch(envelope, storage, clock)
+            }
+            #[cfg(feature = "postgres")]
+            ControllerStoreRef::Postgres(store) => store
+                .try_borrow_mut()
+                .map_err(|_| {
+                    fleet_store::StoreError::Domain("dispatch claim store unavailable".into())
+                })?
+                .claim_new_task_assignment_for_dispatch(envelope, storage, clock),
+        }
+    }
+
     fn list_pending_assignments(
         &self,
         agent_id: Option<&AgentId>,
@@ -16343,18 +17023,25 @@ impl DispatchAssignmentRepository for ControllerJobRepository<'_> {
         task_id: &fleet_domain::TaskId,
         now: SystemTime,
         reason: &str,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+        atomic_audit: Option<&AuditEvent>,
     ) -> Result<(), Self::Error> {
-        let job_id = self.store.find_task_assignment_job_id(task_id.as_str())?;
-        let changed = self.store.update_active_task_assignment_status(
-            task_id.as_str(),
-            AssignmentStatus::Rejected,
-            now,
-            Some(reason),
-        )?;
-        if changed && let Some(job_id) = job_id {
-            self.store.recompute_job_status_from_assignments(&job_id)?;
+        match self.store {
+            ControllerStoreRef::Sqlite(store) => store.reject_dispatch_assignment_atomic(
+                task_id,
+                now,
+                reason,
+                remediation,
+                atomic_audit,
+            ),
+            #[cfg(feature = "postgres")]
+            ControllerStoreRef::Postgres(store) => store
+                .try_borrow_mut()
+                .map_err(|_| {
+                    fleet_store::StoreError::Domain("dispatch rejection store unavailable".into())
+                })?
+                .reject_dispatch_assignment_atomic(task_id, now, reason, remediation, atomic_audit),
         }
-        Ok(())
     }
 
     fn mark_assignment_dispatched(
@@ -16396,10 +17083,32 @@ impl DispatchAssignmentRepository for ControllerJobRepository<'_> {
         Ok(())
     }
 
-    fn mark_job_expired(&mut self, job_id: &JobId, _now: SystemTime) -> Result<(), Self::Error> {
+    fn find_dispatch_remediation(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<RemediationRequestRecord>, Self::Error> {
         self.store
-            .update_job_status(job_id.as_str(), JobStatus::Expired)?;
-        Ok(())
+            .find_remediation_request_by_job_id_record(job_id.as_str())
+    }
+
+    fn mark_job_expired(
+        &mut self,
+        job_id: &JobId,
+        _now: SystemTime,
+        remediation: Option<&fleet_application::delivery::ControllerPreparedRemediation>,
+    ) -> Result<(), Self::Error> {
+        match self.store {
+            ControllerStoreRef::Sqlite(store) => {
+                store.expire_dispatch_job_atomic(job_id, remediation)
+            }
+            #[cfg(feature = "postgres")]
+            ControllerStoreRef::Postgres(store) => store
+                .try_borrow_mut()
+                .map_err(|_| {
+                    fleet_store::StoreError::Domain("dispatch expiry store unavailable".into())
+                })?
+                .expire_dispatch_job_atomic(job_id, remediation),
+        }
     }
 }
 
@@ -16617,6 +17326,7 @@ fn required_permission_for_route(method: &str, route_path: &str) -> Option<Admin
             Some(AdminPermission::AccountManage)
         }
         ("GET", "/api/agents") => Some(AdminPermission::AgentRead),
+        ("GET", "/api/storage") => Some(AdminPermission::AgentRead),
         ("GET", path) if path.starts_with("/api/agents/") => Some(AdminPermission::AgentRead),
         ("PATCH", path) if path.starts_with("/api/agents/") && path.ends_with("/labels") => {
             Some(AdminPermission::AgentWrite)
@@ -16974,6 +17684,10 @@ fn json_escape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod dispatch_storage_tests;
+    mod scheduled_drift_storage_tests;
+    mod secret_report_tests;
+    mod verification_storage_tests;
     use super::*;
     use fleet_store::SqliteStore;
     use std::io::{Read, Write};
@@ -17248,12 +17962,14 @@ mod tests {
             .insert_admin_token_hash(&hash_token("owner-token"))
             .unwrap();
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::sqlite(store))),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
         let request = "POST /api/catalog/sources HTTP/1.1\r\nAuthorization: Bearer owner-token\r\n\r\n{\"source_id\":\"public-catalog\",\"url\":\"https://example.com/fleet/catalog.git\",\"reference\":\"main\"}";
@@ -17293,12 +18009,14 @@ mod tests {
             )
             .unwrap();
         let viewer_state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::sqlite(viewer_store))),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
         let forbidden = register_catalog_source_http(
@@ -17343,12 +18061,14 @@ mod tests {
             }),
         );
         let state = ControllerAppState {
+            storage: None,
             store: store.clone(),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: Some(worker.submitter()),
+            verification_recovery: None,
             admin_auth: None,
         };
         register_catalog_source_http(
@@ -17394,12 +18114,14 @@ mod tests {
         let unready_commit = CatalogCommitId::new("b".repeat(40)).unwrap();
         let unready = source.begin_sync(unready_commit.clone());
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::sqlite(store))),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
         {
@@ -18794,6 +19516,25 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_websocket_commits_and_returns_persisted_output_and_lifecycle_receipts() {
+        authenticated_websocket_report_receipts_with_storage(None).await;
+    }
+
+    #[tokio::test]
+    async fn storage_blocked_websocket_preserves_output_lifecycle_and_exact_receipts() {
+        use fleet_application::storage_admission::NewWorkStorageCheck;
+        let (monitor, context) = dispatch_storage_tests::blocked_critical_context();
+        let admission = storage_runtime::prepare_admission(Some(context.clone())).await;
+        assert_eq!(
+            admission.check_new_work().unwrap_err().reason(),
+            fleet_domain::storage_pressure::CapacityBlockReason::LowSpace
+        );
+        authenticated_websocket_report_receipts_with_storage(Some(context)).await;
+        monitor.shutdown().unwrap();
+    }
+
+    async fn authenticated_websocket_report_receipts_with_storage(
+        storage: Option<Arc<storage_runtime::ControllerStorageContext>>,
+    ) {
         use fleet_domain::delivery::{ReportClass, ReportKey};
 
         let root = tempfile::tempdir().unwrap();
@@ -18856,6 +19597,7 @@ mod tests {
         let verify_key = controller_identity.public_key.clone();
         let store = Arc::new(Mutex::new(ControllerStore::Sqlite(sqlite)));
         let state = ControllerAppState {
+            storage,
             store: store.clone(),
             artifact_store: Arc::new(Mutex::new(
                 LocalArtifactStore::new(root.path().join("artifacts")).unwrap(),
@@ -18864,6 +19606,7 @@ mod tests {
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -19484,6 +20227,7 @@ mod tests {
             response.contains("\"controller_signing_fingerprint\":\"dev-controller-fingerprint\"")
         );
         assert!(response.contains("\"tls_endpoint\""));
+        assert!(response.contains("\"storage_guard_profile\":\"fleet_storage_v1\""));
     }
 
     #[test]
@@ -21877,6 +22621,16 @@ mod tests {
             .pointer("/components/schemas/RemediationRequestResponse/properties")
             .and_then(serde_json::Value::as_object)
             .expect("remediation response schema must expose properties");
+        assert_eq!(
+            remediation_properties["origin_drift_report_id"]["type"],
+            "string"
+        );
+        for schema in ["LatestDriftReportResponse", "DriftReportItem"] {
+            assert_eq!(
+                document["components"]["schemas"][schema]["properties"]["report_id"]["type"],
+                "string"
+            );
+        }
         for field in [
             "runbook_document",
             "rendered_body",
@@ -22642,7 +23396,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
         let request = command_job_request("job-1", "agent-1", true);
 
         let response = route_request_with_sessions(&request, &store, &sessions).unwrap();
@@ -22703,7 +23457,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
 
         let response = route_request_with_sessions(
             &command_job_request("job-capability", "agent-1", true),
@@ -22765,8 +23519,8 @@ mod tests {
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
         {
             let mut registry = sessions.lock().unwrap();
-            registry.register(runbook_handle);
-            registry.register(drift_handle);
+            register_storage_guard_session(&mut registry, runbook_handle);
+            register_storage_guard_session(&mut registry, drift_handle);
         }
 
         let runbook_response = route_request_with_sessions(
@@ -22908,8 +23662,8 @@ mod tests {
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
         {
             let mut registry = sessions.lock().unwrap();
-            registry.register(handle_1);
-            registry.register(handle_2);
+            register_storage_guard_session(&mut registry, handle_1);
+            register_storage_guard_session(&mut registry, handle_2);
         }
         let request = command_selector_job_request(
             "job-concurrency-one",
@@ -22969,7 +23723,7 @@ mod tests {
                 vec!["persistent_session".to_owned()],
                 Some(64),
             );
-            sessions.lock().unwrap().register(handle);
+            register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
             receivers.push(receiver);
         }
         let request = command_selector_job_request(
@@ -23022,7 +23776,7 @@ mod tests {
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
         {
             let mut registry = sessions.lock().unwrap();
-            registry.register(handle);
+            register_storage_guard_session(&mut registry, handle);
             registry
                 .try_send("agent-1", task_assignment_wire_message("agent-1"))
                 .unwrap();
@@ -23074,7 +23828,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
 
         let output = dispatch_pending_assignments(
             &store,
@@ -23082,6 +23836,7 @@ mod tests {
             Some(AgentId::new("agent-1").unwrap()),
             None,
             1,
+            &TestAllowStorage,
         )
         .unwrap();
         let sent = receiver.try_recv().expect("queued assignment should drain");
@@ -23116,7 +23871,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
         let request = command_job_request("job-revoked", "agent-revoked", true);
 
         let response = route_request_with_sessions(&request, &store, &sessions).unwrap();
@@ -23145,7 +23900,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
 
         let body = serde_json::to_string(&CreateCommandJobRequest {
             job_id: "job-needs-approval".to_owned(),
@@ -23203,7 +23958,7 @@ mod tests {
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
 
         let create_response = route_request_with_sessions(
             &high_risk_command_job_request("job-approval", "agent-1", "bash"),
@@ -26256,12 +27011,14 @@ spec:
         store.save_remediation_request_record(&remediation).unwrap();
         let root = artifact_test_root("remediation-verification-disconnect");
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::Sqlite(store))),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
 
@@ -26296,6 +27053,7 @@ spec:
         );
         handle_agent_task_data_message_from_state(&state, "agent-1", result.clone()).unwrap();
         handle_agent_task_data_message_from_state(&state, "agent-1", result).unwrap();
+        recover_pending_remediation_verifications(&state, 10, &TestAllowStorage).unwrap();
 
         let guard = lock_store(&state).unwrap();
         let store = sqlite_test_store(&guard);
@@ -26408,12 +27166,14 @@ spec:
             store.save_remediation_request_record(&remediation).unwrap();
             let root = artifact_test_root(&format!("remediation-verification-{suffix}"));
             let state = ControllerAppState {
+                storage: None,
                 store: Arc::new(Mutex::new(ControllerStore::Sqlite(store))),
                 artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
                 identity: Arc::new(ControllerIdentity::dev_insecure()),
                 metadata: Arc::new(ControllerRuntimeMetadata::default()),
                 sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
                 catalog_sync_submitter: None,
+                verification_recovery: None,
                 admin_auth: None,
             };
             let execution_job_id = format!("job-remediation-{suffix}");
@@ -26452,6 +27212,7 @@ spec:
                 ),
             )
             .unwrap();
+            recover_pending_remediation_verifications(&state, 10, &TestAllowStorage).unwrap();
             let verification_job_id = {
                 let guard = lock_store(&state).unwrap();
                 let store = sqlite_test_store(&guard);
@@ -26570,17 +27331,21 @@ spec:
         store.save_remediation_request_record(&legacy).unwrap();
         let root = artifact_test_root("remediation-verification-startup-recovery");
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::Sqlite(store))),
             artifact_store: Arc::new(Mutex::new(LocalArtifactStore::new(&root).unwrap())),
             identity: Arc::new(ControllerIdentity::dev_insecure()),
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
 
-        let first = recover_pending_remediation_verifications(&state, 1).unwrap();
-        let second = recover_pending_remediation_verifications(&state, 10).unwrap();
+        let first =
+            recover_pending_remediation_verifications(&state, 1, &TestAllowStorage).unwrap();
+        let second =
+            recover_pending_remediation_verifications(&state, 10, &TestAllowStorage).unwrap();
 
         assert_eq!(
             first,
@@ -26589,6 +27354,7 @@ spec:
                 created: 1,
                 existing: 0,
                 skipped: 0,
+                deferred: 0,
             }
         );
         assert_eq!(
@@ -26598,6 +27364,7 @@ spec:
                 created: 1,
                 existing: 0,
                 skipped: 1,
+                deferred: 0,
             }
         );
         let guard = lock_store(&state).unwrap();
@@ -26693,6 +27460,7 @@ spec:
         )
         .unwrap();
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: address.ip().to_string(),
             port: address.port(),
             external_url: None,
@@ -26705,7 +27473,10 @@ spec:
         };
 
         let result = run_axum_controller_server(
-            config,
+            ControllerRuntimeBootstrap {
+                config,
+                storage: None,
+            },
             trust,
             ControllerStore::sqlite(store),
             LocalArtifactStore::new(root.join("artifacts")).unwrap(),
@@ -27052,6 +27823,184 @@ spec:
     }
 
     #[test]
+    fn authenticated_one_shot_drift_receipt_stores_one_uncorrelated_observation() {
+        use fleet_domain::delivery::{ReportClass, ReportKey};
+        use fleet_protocol::delivery_v2::{
+            V2DriftEvidenceReportBody, V2DriftStatusWire, V2TaskReportWire,
+        };
+
+        let sqlite = SqliteStore::in_memory().unwrap();
+        sqlite
+            .insert_admin_token_hash(&hash_token("admin-token"))
+            .unwrap();
+        save_test_agent_with_labels(&sqlite, "agent-drift", vec![("role", "web")]);
+        save_test_agent_with_labels(&sqlite, "agent-other", vec![("role", "web")]);
+        let policy = r#"
+apiVersion: fleet.sponzey.dev/v1alpha1
+kind: Policy
+metadata:
+  name: nginx-running
+spec:
+  selector:
+    matchLabels:
+      role: web
+  checks:
+    - id: nginx-service
+      service:
+        name: nginx
+        state: running
+  remediation:
+    runbookRef: runbooks/nginx-remediate.yml
+    approvalRequired: true
+"#;
+        sqlite
+            .save_policy_source("nginx-running", "nginx-running", 1, policy)
+            .unwrap();
+        let body = serde_json::json!({
+            "job_id": "job-drift-once",
+            "target_agent_ids": ["agent-drift"],
+            "policy_document": policy,
+            "timeout_seconds": 30,
+            "expires_in_seconds": 60
+        })
+        .to_string();
+        let request = format!(
+            "POST /api/jobs/drift-check HTTP/1.1\r\nAuthorization: Bearer admin-token\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        assert!(
+            route_request(&request, &sqlite)
+                .unwrap()
+                .starts_with("HTTP/1.1 201")
+        );
+        let assignments = sqlite
+            .list_pending_drift_check_assignments_for_agent("agent-drift")
+            .unwrap();
+        assert_eq!(assignments.len(), 1);
+        let envelope = &assignments[0].envelope;
+        let namespace = sqlite.controller_delivery_identity().unwrap().namespace;
+        let body = serde_json::to_vec(&V2DriftEvidenceReportBody {
+            status: V2DriftStatusWire::Drifted,
+            expected: "running".to_owned(),
+            actual: "stopped".to_owned(),
+        })
+        .unwrap();
+        let signer_pair = fleet_core::generate_agent_key_pair().unwrap();
+        let signer = ControllerIdentity {
+            public_key: signer_pair.public_key_hex,
+            fingerprint: signer_pair.fingerprint,
+            private_key: signer_pair.private_key_hex,
+        };
+        let make_report = |agent_id| {
+            let key = ReportKey::new(
+                &namespace,
+                agent_id,
+                envelope.job_id.as_str(),
+                envelope.task_id.as_str(),
+                "drift-evidence",
+            )
+            .unwrap();
+            V2TaskReportWire::new(&key, ReportClass::DriftEvidence, &body).unwrap()
+        };
+        let checked_at = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        let mut store = ControllerStore::Sqlite(sqlite);
+        assert!(
+            commit_authenticated_drift_evidence_report(
+                &mut store,
+                "agent-other",
+                "corr-other",
+                &make_report("agent-other"),
+                &signer,
+                700,
+                checked_at,
+            )
+            .is_err()
+        );
+        let report = make_report("agent-drift");
+        let key = ReportKey::new(
+            &namespace,
+            "agent-drift",
+            envelope.job_id.as_str(),
+            envelope.task_id.as_str(),
+            "drift-evidence",
+        )
+        .unwrap();
+        let pending = fleet_application::delivery::ControllerInboxReport::new(
+            key,
+            ReportClass::DriftEvidence,
+            body,
+        );
+        assert_eq!(
+            fleet_application::delivery::StageControllerInboxReport::execute(
+                &mut store,
+                "agent-drift",
+                &namespace,
+                1024,
+                &pending,
+            )
+            .unwrap(),
+            fleet_application::delivery::InboxStageOutcome::StagedPendingEffects,
+        );
+        let first = commit_authenticated_drift_evidence_report(
+            &mut store,
+            "agent-drift",
+            "corr-drift",
+            &report,
+            &signer,
+            700,
+            checked_at,
+        )
+        .unwrap();
+        let replay = commit_authenticated_drift_evidence_report(
+            &mut store,
+            "agent-drift",
+            "corr-replay",
+            &report,
+            &signer,
+            800,
+            checked_at + Duration::from_secs(1),
+        )
+        .unwrap();
+        let fleet_protocol::WirePayload::ReportReceipt(receipt) = first.payload else {
+            panic!("expected stored drift evidence receipt");
+        };
+        assert_eq!(
+            receipt.statement.disposition,
+            fleet_protocol::receipt::ReportDispositionWire::Stored
+        );
+        assert_eq!(
+            replay.payload,
+            fleet_protocol::WirePayload::ReportReceipt(receipt)
+        );
+        let sqlite = sqlite_test_store(&store);
+        let observations = sqlite.list_drift_reports("agent-drift", 10, None).unwrap();
+        assert_eq!(observations.len(), 1);
+        let observation = &observations[0];
+        assert_eq!(observation.report.status, DriftStatus::Drifted);
+        assert_eq!(observation.report.policy_name, "agent-reported");
+        assert_eq!(observation.report.expected, "running");
+        assert_eq!(observation.report.actual, "stopped");
+        assert_eq!(
+            observation.provenance,
+            DriftReportProvenance::uncorrelated()
+        );
+        assert_eq!(
+            sqlite
+                .audit_count_by_category(AuditCategory::Drift)
+                .unwrap(),
+            2
+        );
+        assert!(sqlite.latest_drift_report("agent-other").unwrap().is_none());
+        assert!(
+            sqlite
+                .list_remediation_request_records(None, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn authenticated_drift_evidence_receipt_commits_effects_once_without_completing_job() {
         use fleet_domain::delivery::{ReportClass, ReportKey};
 
@@ -27090,8 +28039,13 @@ spec:
                 checked_at - Duration::from_secs(1),
             )
             .unwrap();
-        run_due_scheduled_drift_once(&sqlite, &ControllerIdentity::dev_insecure(), checked_at)
-            .unwrap();
+        run_due_scheduled_drift_once(
+            &sqlite,
+            &ControllerIdentity::dev_insecure(),
+            checked_at,
+            &TestAllowStorage,
+        )
+        .unwrap();
         let assignment = sqlite
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap()
@@ -28006,7 +28960,7 @@ spec:
         );
         job.queue(true).unwrap();
         let runbook = fleet_domain::RunbookExecutionTask::new(
-            "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nmetadata:\n  name: artifact-result\nspec:\n  steps: []",
+            "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: artifact-result\nselector: role=web\nsteps:\n  - id: fixture\n    file.template:\n      dest: /etc/fixture.conf\n      content: rendered fixture body\n",
             Duration::from_secs(30),
         )
         .unwrap();
@@ -28249,7 +29203,7 @@ spec:
             &report,
             &signer,
             200,
-            Some(&artifact_store),
+            None,
         )
         .unwrap();
         assert_eq!(replay.payload, first.payload);
@@ -28384,8 +29338,8 @@ spec:
                     ArtifactRetentionClass::RenderedTemplate,
                 )
                 .unwrap(),
-            Some(b"rendered fixture body".to_vec()),
-            "terminal rejection can leave a documented file-only orphan"
+            None,
+            "terminal rejection must not create a new artifact file"
         );
         let terminal_recovery =
             run_pending_final_result_recovery_pass(&mut reopened, &artifact_store, &signer, 500)
@@ -28586,7 +29540,7 @@ spec:
         );
         job.queue(true).unwrap();
         let runbook = fleet_domain::RunbookExecutionTask::new(
-            "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nmetadata:\n  name: late-result\nspec:\n  steps: []",
+            "apiVersion: fleet.sponzey.dev/v1alpha1\nkind: Runbook\nname: late-result\nselector: role=web\nsteps:\n  - id: facts\n    facts.collect:\n      scope: local\n",
             Duration::from_secs(30),
         )
         .unwrap();
@@ -29184,8 +30138,13 @@ spec:
                 checked_at - Duration::from_secs(1),
             )
             .unwrap();
-        run_due_scheduled_drift_once(&sqlite, &ControllerIdentity::dev_insecure(), checked_at)
-            .unwrap();
+        run_due_scheduled_drift_once(
+            &sqlite,
+            &ControllerIdentity::dev_insecure(),
+            checked_at,
+            &TestAllowStorage,
+        )
+        .unwrap();
         let assignment = sqlite
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap()
@@ -29461,6 +30420,7 @@ spec:
         drop(store);
 
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::Sqlite(
                 SqliteStore::open(&database).unwrap(),
             ))),
@@ -29471,16 +30431,17 @@ spec:
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
         assert_eq!(
-            recover_pending_remediation_verifications(&state, 10)
+            recover_pending_remediation_verifications(&state, 10, &TestAllowStorage)
                 .unwrap()
                 .created,
             1
         );
         assert_eq!(
-            recover_pending_remediation_verifications(&state, 10)
+            recover_pending_remediation_verifications(&state, 10, &TestAllowStorage)
                 .unwrap()
                 .created,
             0
@@ -29566,7 +30527,7 @@ spec:
             .save_remediation_verification_job(
                 "remediation-recovery",
                 "job-verification-recovery",
-                SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(50),
             )
             .unwrap();
         let evidence = DriftReport {
@@ -29588,7 +30549,7 @@ spec:
                     1,
                     fleet_domain::DriftCheckPurpose::RemediationVerification,
                 ),
-                SystemTime::UNIX_EPOCH + Duration::from_secs(80),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(50),
             )
             .unwrap();
         store
@@ -29602,6 +30563,7 @@ spec:
         drop(store);
 
         let state = ControllerAppState {
+            storage: None,
             store: Arc::new(Mutex::new(ControllerStore::Sqlite(
                 SqliteStore::open(&database).unwrap(),
             ))),
@@ -29612,6 +30574,7 @@ spec:
             metadata: Arc::new(ControllerRuntimeMetadata::default()),
             sessions: Arc::new(Mutex::new(AgentSessionRegistry::default())),
             catalog_sync_submitter: None,
+            verification_recovery: None,
             admin_auth: None,
         };
 
@@ -30122,7 +31085,13 @@ spec:
                 now - Duration::from_secs(1),
             )
             .unwrap();
-        run_due_scheduled_drift_once(&store, &ControllerIdentity::dev_insecure(), now).unwrap();
+        run_due_scheduled_drift_once(
+            &store,
+            &ControllerIdentity::dev_insecure(),
+            now,
+            &TestAllowStorage,
+        )
+        .unwrap();
         let assignment = store
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap()
@@ -30279,7 +31248,13 @@ spec:
                 now - Duration::from_secs(1),
             )
             .unwrap();
-        run_due_scheduled_drift_once(&store, &ControllerIdentity::dev_insecure(), now).unwrap();
+        run_due_scheduled_drift_once(
+            &store,
+            &ControllerIdentity::dev_insecure(),
+            now,
+            &TestAllowStorage,
+        )
+        .unwrap();
         let assignment = store
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap()
@@ -30364,7 +31339,13 @@ spec:
                 now - Duration::from_secs(1),
             )
             .unwrap();
-        run_due_scheduled_drift_once(&store, &ControllerIdentity::dev_insecure(), now).unwrap();
+        run_due_scheduled_drift_once(
+            &store,
+            &ControllerIdentity::dev_insecure(),
+            now,
+            &TestAllowStorage,
+        )
+        .unwrap();
         let assignment = store
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap()
@@ -30624,7 +31605,8 @@ spec:
             .unwrap();
         let identity = ControllerIdentity::dev_insecure();
 
-        let output = run_due_scheduled_drift_once(&store, &identity, now).unwrap();
+        let output =
+            run_due_scheduled_drift_once(&store, &identity, now, &TestAllowStorage).unwrap();
         let pending = store
             .list_pending_dispatch_assignments(None, None, 10)
             .unwrap();
@@ -31061,7 +32043,7 @@ spec:
             Some(64),
         );
         let sessions = Arc::new(Mutex::new(AgentSessionRegistry::default()));
-        sessions.lock().unwrap().register(handle);
+        register_storage_guard_session(&mut sessions.lock().unwrap(), handle);
         route_request_with_sessions(
             &command_job_request("job-detail-1", "agent-1", true),
             &store,
@@ -31484,6 +32466,7 @@ spec:
     #[test]
     fn controller_resolves_default_database_settings_once_from_data_dir() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: None,
@@ -31506,6 +32489,7 @@ spec:
     #[test]
     fn controller_resolves_default_artifact_store_settings_once_from_data_dir() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: None,
@@ -31534,6 +32518,7 @@ spec:
     #[test]
     fn controller_secret_provider_factory_builds_disabled_from_default_settings() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: None,
@@ -31638,6 +32623,7 @@ spec:
     #[test]
     fn controller_rejects_postgres_backend_at_bootstrap_without_url_leak() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: None,
@@ -31726,6 +32712,7 @@ spec:
     #[test]
     fn controller_allows_remote_bind_with_https_external_url() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "0.0.0.0".to_owned(),
             port: 7700,
             external_url: Some("https://fleet.example.com".to_owned()),
@@ -31743,6 +32730,7 @@ spec:
     #[test]
     fn controller_allows_remote_http_external_url() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("http://192.168.0.10:7700".to_owned()),
@@ -31764,6 +32752,7 @@ spec:
     #[test]
     fn controller_marks_plain_http_listener_without_external_url() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: None,
@@ -31784,6 +32773,7 @@ spec:
     #[test]
     fn controller_does_not_mark_https_external_url_behind_proxy_as_insecure() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://fleet.example.com".to_owned()),
@@ -31818,6 +32808,7 @@ spec:
     #[test]
     fn controller_requires_tls_cert_and_key_together() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -31840,6 +32831,7 @@ spec:
         let dir = unique_test_dir("controller-valid-tls");
         let (cert_path, key_path) = write_test_tls_material(&dir);
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -31857,6 +32849,7 @@ spec:
     #[test]
     fn controller_rejects_agent_client_ca_cert_until_mtls_enforcement_exists() {
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -31885,6 +32878,7 @@ spec:
         let data_dir = dir.join("data");
         let (cert_path, key_path) = write_test_tls_material(&tls_dir);
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -31919,6 +32913,7 @@ spec:
         let cert_path = controller_dir.join("server.crt");
         let shared_key_path = controller_dir.join("controller_private.key");
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -31947,6 +32942,7 @@ spec:
         let shared_public_path = controller_dir.join("controller_public.key");
         let tls_key_path = controller_dir.join("server.key");
         let config = ControllerServerConfig {
+            storage_protection: Default::default(),
             host: "127.0.0.1".to_owned(),
             port: 7700,
             external_url: Some("https://127.0.0.1:7700".to_owned()),
@@ -32325,6 +33321,7 @@ spec:
         let handle = std::thread::spawn(move || {
             start_controller_server_until(
                 ControllerServerConfig {
+                    storage_protection: Default::default(),
                     host: "127.0.0.1".to_owned(),
                     port,
                     external_url: Some(format!("http://127.0.0.1:{port}")),
@@ -32363,6 +33360,7 @@ spec:
         let handle = std::thread::spawn(move || {
             start_controller_server_until(
                 ControllerServerConfig {
+                    storage_protection: Default::default(),
                     host: "127.0.0.1".to_owned(),
                     port,
                     external_url: Some(format!("https://localhost:{port}")),
@@ -32796,7 +33794,7 @@ spec:
         }
     }
 
-    fn save_test_agent(store: &SqliteStore, id: &str) {
+    pub(super) fn save_test_agent(store: &SqliteStore, id: &str) {
         let key_pair = fleet_core::generate_agent_key_pair().unwrap();
         store
             .save_agent(agent_fixture(
@@ -32806,6 +33804,27 @@ spec:
                 &key_pair.fingerprint,
             ))
             .unwrap();
+    }
+
+    // Explicit supported peer fixture; production registration remains Unknown.
+    fn register_storage_guard_session(
+        registry: &mut AgentSessionRegistry,
+        handle: AgentSessionHandle,
+    ) {
+        let agent_id = handle.agent_id.clone();
+        let connection_id = handle.connection_id.clone();
+        registry.register(handle);
+        let message = fleet_protocol::WireMessage::new(
+            "fixture-guard",
+            "fixture-guard",
+            Some(agent_id.clone()),
+            1,
+            fleet_protocol::WirePayload::MetricsSnapshot {
+                agent_id: agent_id.clone(),
+                body: r#"{"fleet_storage":{"profile":"fleet_storage_v1"}}"#.into(),
+            },
+        );
+        assert!(registry.record_storage_profile(&agent_id, &connection_id, &message));
     }
 
     fn session_handle(

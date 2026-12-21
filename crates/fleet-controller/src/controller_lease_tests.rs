@@ -16,6 +16,7 @@ fn fixture() -> tempfile::TempDir {
 
 fn config(data_dir: &Path) -> ControllerServerConfig {
     ControllerServerConfig {
+        storage_protection: Default::default(),
         host: "127.0.0.1".to_owned(),
         port: 0,
         external_url: None,

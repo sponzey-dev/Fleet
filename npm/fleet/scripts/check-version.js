@@ -9,8 +9,8 @@ const repositoryMatch = cargoToml.match(
   /\[workspace\.package\][\s\S]*?\nrepository\s*=\s*"([^"]+)"/,
 );
 const expectedLicense = "AGPL-3.0-only";
-const expectedCargoRepository = "https://github.com/sponzey-lab/Fleet";
-const expectedNpmRepository = "git+https://github.com/sponzey-lab/Fleet.git";
+const expectedCargoRepository = "https://github.com/sponzey-dev/Fleet";
+const expectedNpmRepository = "git+https://github.com/sponzey-dev/Fleet.git";
 
 if (!versionMatch) {
   console.error("workspace package version was not found in Cargo.toml");

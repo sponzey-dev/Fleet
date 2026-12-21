@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "calibration",
+  "topology": {"hosts": 1, "agent_kind": "real", "build": "release", "transport": "https", "store": "sqlite", "placement": "same-linux-vm"},
+  "workload": {"agents": 4, "jobs": 12, "fanout": 2, "active_per_agent": 1, "output_bytes": 4096, "command_duration_ms": 100, "telemetry_seconds": 30, "api_readers": 1, "api_reads": 24, "warmup_jobs": 2},
+  "measurement": {"repeats": 3, "poll_ms": 100, "sample_ms": 250, "seed": 4242, "initial_data": "clean", "fault": "none", "log_profile": "field-debug"},
+  "limits": {"wall_seconds": 300, "request_seconds": 10, "task_seconds": 30, "drain_seconds": 60, "cleanup_seconds": 15, "rss_bytes": 1610612736, "fixture_bytes": 1073741824, "min_disk_free_bytes": 8589934592, "max_processes": 32, "cpu_percent": 150, "cpu_over_limit_samples": 20}
+}
